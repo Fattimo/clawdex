@@ -24,7 +24,7 @@ launch --watcher focus_width.py --title Codex zsh -lic "codex resume --last; exe
 new_tab appcodex
 cd ~/Projects/appcodex
 layout horizontal
-launch --watcher focus_width.py --title Claude zsh -lic "if [[ -f ../kitty-appcodex/.git ]]; then cd ../kitty-appcodex && claude --continue; else claude --worktree kitty-appcodex; fi; exec zsh"
+launch --watcher focus_width.py --title Claude zsh -lic 'source "${KITTY_CONFIG_DIRECTORY:-$HOME/.config/kitty}/appcodex-worktree.zsh"; exec zsh'
 launch --watcher focus_width.py --title Codex zsh -lic "codex resume --last; exec zsh"
 
 new_tab clawdex

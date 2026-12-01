@@ -27,6 +27,72 @@ AGENT="${CLAWDEX_AGENT:-${1:-claude}}"
 PAYLOAD="$(cat)"
 HAS_JQ="$(command -v jq 2>/dev/null || true)"
 
+# Herdr workers have a parent terminal; only parentless terminals drive the pet.
+# HC_SCOPE is unique to the terminal launch (not inherited from its parent).
+# Include the core socket too, so cached addresses cannot cross core instances.
+# A cold lookup runs detached, with a one-second deadline, then replays this
+# event if allowed. Events racing that lookup are dropped. Warm worker hooks
+# exit here without parsing the payload, contacting hc, or writing the trail.
+if [ -n "${HC_TERMINAL_ID:-}" ]; then
+  case "$HC_TERMINAL_ID" in *[!a-zA-Z0-9_-]*) exit 0 ;; esac
+  CACHE_DIR="$HOME/.clawdex/cache/herdr-v1"
+  CACHE_KEY="$(printf '%s\n' "${HC_TERMINAL_SOCKET:-}" "${HC_SCOPE:-}" "$HC_TERMINAL_ID" | cksum | tr ' ' '-')"
+  CACHE_FILE="$CACHE_DIR/$HC_TERMINAL_ID-$CACHE_KEY"
+  CLASS=""
+  if [ -f "$CACHE_FILE" ]; then
+    IFS= read -r CLASS < "$CACHE_FILE" 2>/dev/null || true
+    [ "$CLASS" = orchestrator ] || exit 0
+  else
+    [ -n "$HAS_JQ" ] && command -v hc >/dev/null 2>&1 || exit 0
+    # Home-owned, private files; mkdir is also the cross-process lookup lock.
+    umask 077
+    mkdir -p "$CACHE_DIR" 2>/dev/null || exit 0
+    mkdir "$CACHE_FILE.lock" 2>/dev/null || exit 0
+    (
+      trap 'rm -f "$CACHE_FILE.lock/snapshot" "$CACHE_FILE.lock/decision"; rmdir "$CACHE_FILE.lock" 2>/dev/null' 0
+      CLASS=worker
+      hc ls --json > "$CACHE_FILE.lock/snapshot" 2>/dev/null &
+      LOOKUP_PID=$!
+      (sleep 1; kill "$LOOKUP_PID" 2>/dev/null) &
+      WATCHDOG_PID=$!
+      if wait "$LOOKUP_PID" 2>/dev/null; then
+        CLASS="$(jq -er --arg id "$HC_TERMINAL_ID" '
+          [.terminals[] | select(.address == $id)] |
+          if length == 1 and (.[0].parent == null or .[0].parent == "")
+          then "orchestrator" else "worker" end
+        ' "$CACHE_FILE.lock/snapshot" 2>/dev/null)" || CLASS=worker
+      fi
+      kill "$WATCHDOG_PID" 2>/dev/null || true
+      wait "$WATCHDOG_PID" 2>/dev/null || true
+      printf '%s\n' "$CLASS" > "$CACHE_FILE.lock/decision" || exit 0
+      mv -f "$CACHE_FILE.lock/decision" "$CACHE_FILE" || exit 0
+      if [ "$CLASS" = orchestrator ]; then
+        printf '%s' "$PAYLOAD" | sh "$0" "$@"
+      fi
+    ) </dev/null >/dev/null 2>&1 &
+    exit 0
+  fi
+fi
+
+# Identity fields must come from the payload itself, never tool_input (an Agent
+# invocation may itself contain agent_id). agent_type alone also occurs in a
+# top-level `claude --agent` session and does not identify a subagent.
+# https://code.claude.com/docs/en/hooks#common-input-fields
+json_get_top() {
+  if [ -n "$HAS_JQ" ]; then
+    printf '%s' "$PAYLOAD" | jq -r --arg key "$1" '.[$key] // empty | select(type == "string")' 2>/dev/null
+  else
+    # The fallback is conservative, like the legacy basic JSON extractor.
+    printf '%s' "$PAYLOAD" | tr -d '\n' \
+      | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
+  fi
+}
+
+EVENT="$(json_get_top hook_event_name)"
+SUBAGENT="$(json_get_top agent_id)"
+case "$EVENT" in SubagentStart|SubagentStop) exit 0 ;; esac
+[ -z "$SUBAGENT" ] || exit 0
+
 # Tiny JSON field extractor. Avoids a jq dependency — clawdex must work on
 # any user's machine. Pulls a top-level string field by name.
 json_get() {
@@ -65,16 +131,11 @@ find_root() {
   printf '%s' "$1"
 }
 
-EVENT="$(json_get hook_event_name)"
 TOOL="$(json_get tool_name)"
 TRANSCRIPT="$(json_get transcript_path)"
 SESSION_ID="$(json_get session_id)"
 TURN_ID="$(json_get turn_id)"
 SESSION_SOURCE="$(json_get source)"
-# Set when the event fires inside a Claude Code subagent (its tool calls, and
-# SubagentStart/Stop). transcript_path is still the PARENT session's, so the
-# daemon folds the subagent into that session's pill instead of giving it one.
-SUBAGENT="$(json_get agent_id)"
 # Project the event came from. CWD is the agent's live working dir; ROOT is the
 # repo root we actually want to label by and open on click; SOURCE is its name.
 CWD="$(json_get cwd)"
@@ -150,9 +211,7 @@ case "$EVENT" in
   Notification|PermissionRequest)
     # Claude fires Notification; Codex fires PermissionRequest. Same meaning.
     ROW=6; MODE=sticky ;;                       # waiting — permission prompt
-  SubagentStart)
-    ROW=-1; MODE=release ;;                     # parent keeps its own state
-  Stop|SubagentStop)
+  Stop)
     # Use stop_hook_active to detect agent finishing without error.
     ROW=3; MODE=transient ;;                    # waving — done (success path)
   StopFailure)
@@ -207,7 +266,7 @@ case "$EVENT" in
     NARRATION="interrupted" ;;
   PreCompact|PostCompact)
     NARRATION="compacting…" ;;
-  # SessionStart / Stop / SubagentStop: leave empty so the daemon shows the
+  # SessionStart / Stop: leave empty so the daemon shows the
   # latest real prose (the greeting / final answer) instead of a canned line.
 esac
 
@@ -225,9 +284,16 @@ SUBAGENT_ESC="$(json_escape "$SUBAGENT")"
 SESSION_ID_ESC="$(json_escape "$SESSION_ID")"
 TURN_ID_ESC="$(json_escape "$TURN_ID")"
 SESSION_SOURCE_ESC="$(json_escape "$SESSION_SOURCE")"
+HERDR_TERMINAL_ESC="$(json_escape "${HC_TERMINAL_ID:-}")"
+HERDR_SCOPE_ESC="$(json_escape "${HC_SCOPE:-}")"
+HERDR_SOCKET_ESC="$(json_escape "${HC_TERMINAL_SOCKET:-}")"
 AGENT="$(json_escape "$AGENT")"
 TOOL="$(json_escape "$TOOL")"
-MSG="{\"event\":\"$EVENT\",\"agent\":\"$AGENT\",\"tool\":\"$TOOL\",\"row\":$ROW,\"mode\":\"$MODE\",\"ttl\":$TTL,\"text\":\"$TEXT\",\"transcript\":\"$TRANSCRIPT_ESC\",\"source\":\"$SOURCE_ESC\",\"root\":\"$ROOT_ESC\",\"app\":\"$APP_ESC\",\"kitty_window\":\"$KITTY_WIN_ESC\",\"kitty_pid\":\"$KITTY_PID_ESC\",\"kitty_sock\":\"$KITTY_SOCK_ESC\",\"subagent\":\"$SUBAGENT_ESC\",\"session_id\":\"$SESSION_ID_ESC\",\"turn_id\":\"$TURN_ID_ESC\",\"session_source\":\"$SESSION_SOURCE_ESC\",\"ts\":$TS}"
+# The daemon owns the bounded debug trail. No disk writes or extra processes
+# for logging here, and disabled unless the calling agent explicitly opts in.
+TRAIL=false
+if [ "${CLAWDEX_TRAIL:-}" = 1 ] && [ -z "${CLAWDEX_NO_TRAIL:-}" ]; then TRAIL=true; fi
+MSG="{\"event\":\"$EVENT\",\"agent\":\"$AGENT\",\"tool\":\"$TOOL\",\"row\":$ROW,\"mode\":\"$MODE\",\"ttl\":$TTL,\"text\":\"$TEXT\",\"transcript\":\"$TRANSCRIPT_ESC\",\"source\":\"$SOURCE_ESC\",\"root\":\"$ROOT_ESC\",\"app\":\"$APP_ESC\",\"kitty_window\":\"$KITTY_WIN_ESC\",\"kitty_pid\":\"$KITTY_PID_ESC\",\"kitty_sock\":\"$KITTY_SOCK_ESC\",\"subagent\":\"$SUBAGENT_ESC\",\"session_id\":\"$SESSION_ID_ESC\",\"turn_id\":\"$TURN_ID_ESC\",\"session_source\":\"$SESSION_SOURCE_ESC\",\"ts\":$TS,\"trail\":$TRAIL,\"herdr_terminal\":\"$HERDR_TERMINAL_ESC\",\"herdr_scope\":\"$HERDR_SCOPE_ESC\",\"herdr_socket\":\"$HERDR_SOCKET_ESC\"}"
 
 # Best-effort send. If the daemon isn't running, exit silently. Use a short
 # timeout via the OS rather than nc flags (varies between BSD nc and ncat).
@@ -235,12 +301,6 @@ if [ -S "$SOCK" ]; then
   printf '%s\n' "$MSG" | nc -U "$SOCK" >/dev/null 2>&1 &
   # Reap in background; never wait. Detach so Claude Code doesn't block.
   disown 2>/dev/null || true
-fi
-
-# Trail log — first thing to check when "is the pet getting events?" comes up.
-# Toggle off by setting CLAWDEX_NO_TRAIL=1 in your shell env.
-if [ -z "$CLAWDEX_NO_TRAIL" ] && [ -d "$HOME/.clawdex" ]; then
-  printf '%s %s\n' "$(date +%H:%M:%S)" "$MSG" >> "$HOME/.clawdex/hook-trail.log"
 fi
 
 exit 0

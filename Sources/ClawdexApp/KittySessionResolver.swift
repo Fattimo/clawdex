@@ -76,18 +76,33 @@ enum KittySessionResolver {
     /// environment (KERN_PROCARGS2, same-user processes only). Nil unless it
     /// names an existing absolute directory.
     static func launchDirectory(pid: Int) -> String? {
+        validLaunchDirectory(environment(pid: pid)?["PWD"])
+    }
+
+    /// Exec-time metadata, used only locally to verify a terminal launch scope.
+    static func environment(pid: Int) -> [String: String]? {
         guard pid > 0, pid <= Int(Int32.max) else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, Int32(pid)]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size, size <= 1 << 20 else { return nil }
         var buffer = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size, size <= buffer.count else { return nil }
-        return launchDirectory(procargs: Array(buffer[..<size]))
+        return environment(procargs: Array(buffer[..<size]))
     }
 
     /// Parses a KERN_PROCARGS2 buffer: argc, exec path, padding NULs, argv,
     /// then environment strings. Bounds-checked throughout.
     static func launchDirectory(procargs: [UInt8]) -> String? {
+        validLaunchDirectory(environment(procargs: procargs)?["PWD"])
+    }
+
+    private static func validLaunchDirectory(_ path: String?) -> String? {
+        guard let path, path.hasPrefix("/"), path != "/" else { return nil }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue ? path : nil
+    }
+
+    static func environment(procargs: [UInt8]) -> [String: String]? {
         let header = MemoryLayout<Int32>.size
         guard procargs.count > header else { return nil }
         let argc = procargs[0..<header].withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
@@ -96,20 +111,20 @@ enum KittySessionResolver {
         func skipString() { while index < procargs.count, procargs[index] != 0 { index += 1 } }
         func skipNULs() { while index < procargs.count, procargs[index] == 0 { index += 1 } }
         skipString(); skipNULs()                         // exec path + padding
-        for _ in 0..<argc { skipString(); index += 1 }   // argv
-        let prefix = Array("PWD=".utf8)
+        for _ in 0..<argc {
+            guard index < procargs.count else { return nil }
+            skipString(); index += 1
+        }
+        var result: [String: String] = [:]
         while index < procargs.count, procargs[index] != 0 {
             let start = index
             skipString()
             let entry = procargs[start..<index]
             index += 1
-            guard entry.starts(with: prefix),
-                  let path = String(bytes: entry.dropFirst(prefix.count), encoding: .utf8),
-                  path.hasPrefix("/"), path != "/" else { continue }
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue ? path : nil
+            guard let text = String(bytes: entry, encoding: .utf8), let separator = text.firstIndex(of: "=") else { continue }
+            result[String(text[..<separator])] = String(text[text.index(after: separator)...])
         }
-        return nil
+        return result
     }
 
     static func transcriptPath(for threadID: String, sessionsDirectory: URL? = nil) -> String? {

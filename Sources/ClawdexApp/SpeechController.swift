@@ -23,6 +23,18 @@ final class SpeechController {
         var isEmpty: Bool { window.isEmpty }
     }
 
+    struct HerdrTarget: Hashable {
+        var terminal = ""
+        var scope = ""
+        var socket = ""
+        var agent = ""
+        var isEmpty: Bool { terminal.isEmpty }
+        func sourceKey(agent: String) -> String {
+            "herdr" + SpeechController.keySep + socket + SpeechController.keySep + scope
+                + SpeechController.keySep + terminal + SpeechController.keySep + agent
+        }
+    }
+
     private weak var pet: PetWindow?
     private var config: ClawdexConfig
 
@@ -45,7 +57,7 @@ final class SpeechController {
     /// vertically beside the pet. A pill is "lit" only once its turn has
     /// finished and "dim" while it is still working or waiting on a tool.
     /// Pills auto-prune once a session goes quiet (dim + idle past the timeout);
-    /// a lit pill never disappears on its own.
+    /// a live lit pill stays ready; presence checks remove ended clients.
     private final class Pill {
         let window = PillWindow()
         var size: NSSize = .zero
@@ -71,6 +83,7 @@ final class SpeechController {
         var workspaceTab = ""
         var observedClientID: String?
         var observedProcessID: Int?
+        var herdr = HerdrTarget()
         var observedThreadID = ""
         /// Last hook event or transcript growth — the session's activity clock.
         var lastSeen = Date()
@@ -113,6 +126,7 @@ final class SpeechController {
     private var pillOrder: [String] = []        // oldest → newest, alternating sides
     private var pills: [String: Pill] = [:]
     private var knownCodexTranscripts: [String: String] = [:]
+    private var presenceSweepInFlight = false
     private let pillIdleTimeout: TimeInterval = 600   // 10 min quiet → prune
     /// A dim Claude pill with nothing in flight and no activity for this long
     /// shows "?": the turn most likely ended without a hook (Esc before the
@@ -149,7 +163,7 @@ final class SpeechController {
     /// The agent half of a composite "repo<sep>agent" session key.
     private static func agent(ofKey key: String) -> String {
         let parts = key.components(separatedBy: keySep)
-        return parts.count == 2 ? parts[1] : "claude"
+        return parts.count >= 2 ? parts[parts.count - 1] : "claude"
     }
 
     private func color(for source: String) -> NSColor {
@@ -171,8 +185,9 @@ final class SpeechController {
         return identity + keySep + agent
     }
 
-    private func sessionSource(repo: String, root: String, agent: String, sessionID: String = "", transcript: String = "", kitty: KittyTarget = KittyTarget()) -> String {
-        let candidates = pillOrder.filter { pills[$0]?.agent == agent }
+    private func sessionSource(repo: String, root: String, agent: String, sessionID: String = "", transcript: String = "", kitty: KittyTarget = KittyTarget(), herdr: HerdrTarget = HerdrTarget()) -> String {
+        if !herdr.isEmpty { return herdr.sourceKey(agent: agent) }
+        let candidates = pillOrder.filter { pills[$0]?.agent == agent && pills[$0]?.herdr.isEmpty == true }
         if let match = candidates.first(where: { source in
             guard let pill = pills[source] else { return false }
             return (!sessionID.isEmpty && pill.sessionID == sessionID) || (!transcript.isEmpty && pill.transcriptPath == transcript)
@@ -202,9 +217,99 @@ final class SpeechController {
         return Self.sourceKey(repo: repo, root: root, agent: agent)
     }
 
+    /// A failed Kitty socket must not preserve clients whose PIDs are gone.
+    /// EPERM and other uncertain process-query failures keep the entry.
+    func pruneDeadKittyClients(isGone: (Int) -> Bool = { pid in
+        guard pid > 0, pid <= Int(Int32.max) else { return false }
+        return kill(Int32(pid), 0) == -1 && errno == ESRCH
+    }) {
+        for source in pillOrder {
+            if let pid = pills[source]?.observedProcessID, isGone(pid) {
+                removePillOnMain(source: source)
+            }
+        }
+    }
+
+    /// Only definitive answers remove a pill. An unavailable core retries on
+    /// the next sweep without discarding a still-live session's ready state.
+    func reconcileHerdrPresence(_ results: [HerdrTarget: Bool]) {
+        for source in pillOrder {
+            if let target = pills[source]?.herdr, !target.isEmpty, results[target] == false {
+                removePillOnMain(source: source)
+            }
+        }
+    }
+
+    private func refreshSessionPresence() {
+        pruneDeadKittyClients()
+        guard !presenceSweepInFlight else { return }
+        let targets = Set(pills.values.map(\.herdr).filter { !$0.isEmpty })
+        guard !targets.isEmpty else { return }
+        presenceSweepInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var results: [HerdrTarget: Bool] = [:]
+            for target in targets { results[target] = Self.herdrIsAlive(target) }
+            DispatchQueue.main.async { [weak self] in
+                self?.presenceSweepInFlight = false
+                self?.reconcileHerdrPresence(results)
+            }
+        }
+    }
+
+    static func herdrIsAlive(_ target: HerdrTarget, executable: URL? = nil) -> Bool? {
+        guard target.terminal.hasPrefix("t"), target.terminal.count <= 64,
+              target.terminal.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              !target.scope.isEmpty, target.socket.hasPrefix("/") else { return false }
+        let paths = [NSHomeDirectory() + "/.local/bin/hc", "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]
+        guard let executable = executable ?? paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map({ URL(fileURLWithPath: $0) }) else { return nil }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["get", target.terminal, "--json"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["HC_TERMINAL_SOCKET"] = target.socket
+        process.environment = environment
+        let output = Pipe()
+        process.standardOutput = output
+        // hc emits structured errors (including not_found) on stderr.
+        process.standardError = output
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1, execute: deadline)
+            defer { deadline.cancel() }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            guard process.terminationStatus == 0 || object["error"] != nil else { return nil }
+            return herdrPresence(in: object, target: target)
+        } catch { return nil }
+    }
+
+    static func herdrPresence(in object: [String: Any], target: HerdrTarget,
+                             environment: (Int) -> [String: String]? = KittySessionResolver.environment(pid:)) -> Bool? {
+        if let error = object["error"] as? [String: Any] {
+            return error["kind"] as? String == "not_found" ? false : nil
+        }
+        guard object["address"] as? String == target.terminal else { return nil }
+        guard object["state"] as? String == "live",
+              object["parent"] == nil || object["parent"] is NSNull || object["parent"] as? String == "",
+              let foreground = object["foreground"] as? [String: Any],
+              let argv = foreground["argv"] as? [String], let first = argv.first,
+              ["claude", "codex"].contains((first as NSString).lastPathComponent),
+              target.agent.isEmpty || target.agent == (first as NSString).lastPathComponent,
+              let pid = foreground["pid"] as? Int else { return false }
+        guard let childEnvironment = environment(pid) else { return nil }
+        return childEnvironment["HC_TERMINAL_ID"] == target.terminal && childEnvironment["HC_SCOPE"] == target.scope
+    }
+
     func startKittyObservation() {
         guard kittyDiscoveryTimer == nil else { return }
-        kittyDiscoveryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.discoverKittySessions() }
+        kittyDiscoveryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.refreshSessionPresence()
+            self?.discoverKittySessions()
+        }
+        refreshSessionPresence()
         discoverKittySessions()
     }
     func stopKittyObservation() {
@@ -272,7 +377,7 @@ final class SpeechController {
         let grouped = Dictionary(grouping: clients) { sessionSource(repo: "", root: $0.root, agent: $0.agent, kitty: KittyTarget(window: $0.window, sock: socket)) }
         dismissedKittyClients = dismissedKittyClients.filter { !$0.hasPrefix(prefix) || present.contains($0) }
         for source in pillOrder {
-            guard let pill = pills[source] else { continue }
+            guard let pill = pills[source], pill.herdr.isEmpty else { continue }
             if let id = pill.observedClientID, id.hasPrefix(prefix), !present.contains(id), grouped[source]?.count != 1 {
                 removePillOnMain(source: source)
             } else if pill.observedClientID == nil, grouped[source] == nil,
@@ -370,12 +475,12 @@ final class SpeechController {
     func handle(event: String, narration: String?, transcriptPath: String?,
                 source: String?, root: String?, agent: String?, app: String? = nil,
                 subagent: String? = nil, kitty: KittyTarget = KittyTarget(),
-                sessionID: String = "", sessionSource: String = "", turnID: String = "") {
+                sessionID: String = "", sessionSource: String = "", turnID: String = "", herdr: HerdrTarget = HerdrTarget()) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
                 self?.handle(event: event, narration: narration, transcriptPath: transcriptPath, source: source,
                     root: root, agent: agent, app: app, subagent: subagent, kitty: kitty,
-                    sessionID: sessionID, sessionSource: sessionSource, turnID: turnID)
+                    sessionID: sessionID, sessionSource: sessionSource, turnID: turnID, herdr: herdr)
             }
             return
         }
@@ -389,7 +494,15 @@ final class SpeechController {
         // color instead of clobbering one shared entry. `label` is what the user
         // sees — it marks non-Claude agents (e.g. "pylon ·cdx").
         let src = repo.isEmpty ? "" : self.sessionSource(repo: repo, root: root ?? "", agent: agentTag,
-            sessionID: sessionID, transcript: transcriptPath ?? "", kitty: kitty)
+            sessionID: sessionID, transcript: transcriptPath ?? "", kitty: kitty, herdr: herdr)
+        if !herdr.isEmpty {
+            for source in pillOrder where source != src {
+                if let previous = pills[source]?.herdr, previous.terminal == herdr.terminal,
+                   previous.socket == herdr.socket, previous.scope != herdr.scope {
+                    removePillOnMain(source: source)
+                }
+            }
+        }
         let threadID = Self.threadID(fromTranscript: transcriptPath ?? "")
         let resuming = agentTag == "codex" && event == "SessionStart" && sessionSource == "resume"
             && UUID(uuidString: sessionID) != nil
@@ -404,7 +517,7 @@ final class SpeechController {
            let pill = pills[src], (!pill.lit || pill.neutral), !pill.sessionID.isEmpty,
            !sessionID.isEmpty, sessionID != pill.sessionID,
            !(pill.neutral && event == "UserPromptSubmit"), !resuming { return }
-        let label = Self.displayLabel(repo: repo, agent: agentTag)
+        let label = Self.displayLabel(repo: repo, agent: agentTag) + (herdr.isEmpty ? "" : " · " + herdr.terminal)
         // Codex conversation id, recovered from the rollout transcript filename,
         // so a pill click can deep-link straight to that thread.
         if agentTag == "codex" {
@@ -445,7 +558,7 @@ final class SpeechController {
             let lit = event == "SessionStart" && sessionSource == "compact" ? nil : Self.litState(for: event, agent: agentTag)
             updatePill(source: src, label: label, agent: agentTag, root: root ?? "",
                        threadID: threadID, transcriptPath: transcriptPath ?? "",
-                       app: launchApp, kitty: kitty, lit: lit,
+                       app: launchApp, kitty: kitty, herdr: herdr, lit: lit,
                        compacting: event == "PreCompact",
                        compactEnded: (event == "SessionStart" && sessionSource == "compact") || event == "PostCompact",
                        turnEnded: event == "Stop" || event == "StopFailure" || event == "Interrupt", sessionID: sessionID,
@@ -989,7 +1102,7 @@ final class SpeechController {
     /// Create-or-update a session's pill and (optionally) flip its lit state.
     private func updatePill(source: String, label: String, agent: String, root: String,
                             threadID: String, transcriptPath: String, app: String,
-                            kitty: KittyTarget, lit: Bool?, compacting: Bool, compactEnded: Bool = false,
+                            kitty: KittyTarget, herdr: HerdrTarget = HerdrTarget(), lit: Bool?, compacting: Bool, compactEnded: Bool = false,
                             turnEnded: Bool = false, sessionID: String = "", sessionStarted: Bool = false,
                             event: String = "", turnID: String = "", sessionCleared: Bool = false, sessionResumed: Bool = false) {
         let update = { [weak self] in
@@ -1015,12 +1128,13 @@ final class SpeechController {
             if pill.neutral, ["Stop", "StopFailure", "Interrupt"].contains(event) { return }
             pill.label = label
             pill.agent = agent
+            if !herdr.isEmpty { pill.herdr = herdr }
             if !sessionID.isEmpty { pill.sessionID = sessionID }
             if sessionStarted { pill.sessionEpoch += 1 }
             if !root.isEmpty, pill.root != root, pill.observedClientID == nil { pill.root = root; pill.paintedLit = nil }
             if !threadID.isEmpty { pill.threadID = threadID }
             if !app.isEmpty { pill.app = app }
-            if !kitty.isEmpty, pill.observedClientID == nil, pill.kitty != kitty { pill.kitty = kitty; pill.paintedLit = nil }
+            if herdr.isEmpty, !kitty.isEmpty, pill.observedClientID == nil, pill.kitty != kitty { pill.kitty = kitty; pill.paintedLit = nil }
             if sessionResumed {
                 pill.neutral = false; pill.activeTurnID = ""; pill.transcript = TranscriptScan()
                 pill.observedThreadID = threadID.isEmpty ? sessionID : threadID
@@ -1396,7 +1510,8 @@ final class SpeechController {
     private func relayoutPills() {
         guard let pet = pet else { return }
         let badgeSpace = pills.values.contains { $0.badgeContent != nil } ? badgeGap + SubagentBadgeWindow.size : 0
-        let pins = config.showSwitchboard ? config.pinnedWorkspaces : []
+        let hasKittyClients = pills.values.contains { $0.observedClientID != nil }
+        let pins = config.showSwitchboard && hasKittyClients ? config.pinnedWorkspaces : []
         var placements: [String: Int] = [:]
         var occupied = Set<Int>()
         // Pinned rows represent Kitty tabs. A hook from another terminal or

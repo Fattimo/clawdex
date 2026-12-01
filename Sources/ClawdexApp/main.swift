@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var config = ClawdexConfig()
     private let settingsPopover = SettingsPopover()
     private var mouseTrail: MouseTrailController!
+    private let hookTrail = HookTrail()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Hide from Dock & Cmd-Tab. LSUIElement set programmatically since we ship
@@ -153,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let s = try? JSONDecoder().decode(SpeechLine.self, from: data) {
             // Internal Codex workers must not wave/idle the foreground pet.
             if s.agent == "codex", SpeechController.isCodexSubagentTranscript(path: s.transcript ?? "") { return }
+            hookTrail.record(line, enabled: s.trail == true)
             speech.handle(event: s.event ?? "", narration: s.text,
                           transcriptPath: s.transcript, source: s.source,
                           root: s.root, agent: s.agent, app: s.app,
@@ -160,7 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           kitty: SpeechController.KittyTarget(
                               window: s.kitty_window ?? "", pid: s.kitty_pid ?? "",
                               sock: s.kitty_sock ?? ""),
-                          sessionID: s.session_id ?? "", sessionSource: s.session_source ?? "", turnID: s.turn_id ?? "")
+                          sessionID: s.session_id ?? "", sessionSource: s.session_source ?? "", turnID: s.turn_id ?? "",
+                          herdr: SpeechController.HerdrTarget(terminal: s.herdr_terminal ?? "",
+                              scope: s.herdr_scope ?? "", socket: s.herdr_socket ?? "", agent: s.agent ?? "claude"))
         }
 
         machine.ingest(line)
@@ -182,6 +186,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let session_id: String?
         let session_source: String?
         let turn_id: String?
+        let trail: Bool?
+        let herdr_terminal: String?
+        let herdr_scope: String?
+        let herdr_socket: String?
     }
 
     private func saveConfig() {

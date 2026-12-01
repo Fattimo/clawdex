@@ -9,6 +9,101 @@ final class SessionLifecycleTests: XCTestCase {
         (pet.childWindows ?? []).compactMap { $0 as? PillWindow }.filter { $0.isVisible && $0.alphaValue > 0.01 }
     }
 
+    func testSameRepositoryHerdrOrchestratorsStaySeparateFromEachOtherAndKitty() {
+        let pet = PetWindow()
+        let speech = SpeechController(pet: pet, config: ClawdexConfig(messageVisibility: .none))
+        let first = SpeechController.HerdrTarget(terminal: "t12", scope: "launch-12", socket: "/tmp/core.sock")
+        let second = SpeechController.HerdrTarget(terminal: "t19", scope: "launch-19", socket: "/tmp/core.sock")
+        for target in [first, second] {
+            speech.handle(event: "Stop", narration: nil, transcriptPath: nil, source: "demo", root: "/tmp/demo",
+                          agent: "claude", sessionID: target.scope, herdr: target)
+        }
+        speech.reconcileKittySessions([.init(window: "11", processID: 101, agent: "claude", root: "/tmp/demo")], socket: socket)
+        settle()
+        XCTAssertEqual(activePills(pet).count, 3)
+        XCTAssertTrue(activePills(pet).contains { $0.title.contains("t12") })
+        XCTAssertTrue(activePills(pet).contains { $0.title.contains("t19") })
+        speech.handle(event: "SessionEnd", narration: nil, transcriptPath: nil, source: "demo", root: "/tmp/demo",
+                      agent: "claude", sessionID: first.scope, herdr: first)
+        settle()
+        XCTAssertEqual(activePills(pet).count, 2)
+        XCTAssertFalse(activePills(pet).contains { $0.title.contains("t12") })
+    }
+
+    func testLitHerdrSessionsClearOnDefinitiveLivenessFailureAndScopeReuse() {
+        let pet = PetWindow()
+        let speech = SpeechController(pet: pet, config: ClawdexConfig(messageVisibility: .none))
+        let old = SpeechController.HerdrTarget(terminal: "t12", scope: "old", socket: "/tmp/core.sock")
+        var replacement = old
+        replacement.scope = "new"
+        func stop(_ target: SpeechController.HerdrTarget) {
+            speech.handle(event: "Stop", narration: nil, transcriptPath: nil, source: "demo", root: "/tmp/demo",
+                          agent: "claude", sessionID: target.scope, herdr: target)
+        }
+        stop(old); settle()
+        speech.reconcileHerdrPresence([:]) // unavailable core: preserve known live state.
+        settle()
+        XCTAssertEqual(activePills(pet).count, 1)
+        stop(replacement); settle()
+        XCTAssertEqual(activePills(pet).count, 1)
+        speech.reconcileHerdrPresence([old: false]) // late old-scope query cannot remove replacement.
+        settle()
+        XCTAssertEqual(activePills(pet).count, 1)
+        speech.reconcileHerdrPresence([replacement: false])
+        settle()
+        XCTAssertTrue(activePills(pet).isEmpty)
+    }
+
+    func testHerdrPresenceValidatesParentageProcessAndLaunchScope() {
+        let target = SpeechController.HerdrTarget(terminal: "t12", scope: "launch", socket: "/tmp/core.sock", agent: "claude")
+        let object: [String: Any] = ["address": "t12", "parent": NSNull(), "state": "live",
+                                   "foreground": ["pid": 101, "argv": ["claude"]]]
+        func present(_ changed: [String: Any] = [:], scope: String = "launch") -> Bool? {
+            SpeechController.herdrPresence(in: object.merging(changed) { _, new in new }, target: target,
+                environment: { _ in ["HC_TERMINAL_ID": "t12", "HC_SCOPE": scope] })
+        }
+        XCTAssertEqual(present(), true)
+        XCTAssertEqual(present(["parent": "t19"]), false)
+        XCTAssertEqual(present(["state": "finished"]), false)
+        XCTAssertEqual(present(["foreground": ["pid": 101, "argv": ["zsh"]]]), false)
+        XCTAssertEqual(present(["foreground": ["pid": 101, "argv": ["codex"]]]), false)
+        XCTAssertEqual(present(scope: "new-launch"), false)
+        XCTAssertNil(SpeechController.herdrPresence(in: object, target: target, environment: { _ in nil }))
+        XCTAssertEqual(SpeechController.herdrPresence(in: ["error": ["kind": "not_found"]], target: target), false)
+        XCTAssertNil(SpeechController.herdrPresence(in: ["error": ["kind": "unavailable"]], target: target))
+    }
+
+    func testDeadKittyClientsClearEvenWhenTheServerCannotAnswer() {
+        let pet = PetWindow()
+        var config = ClawdexConfig(messageVisibility: .none)
+        config.pinnedWorkspaces = ["demo"]
+        let speech = SpeechController(pet: pet, config: config)
+        speech.reconcileKittySessions([.init(window: "11", processID: 101, agent: "claude", root: "/tmp/demo", tabTitle: "demo")], socket: socket)
+        settle()
+        XCTAssertEqual(activePills(pet).count, 2)
+        speech.pruneDeadKittyClients(isGone: { _ in false })
+        settle()
+        XCTAssertEqual(activePills(pet).count, 2)
+        speech.pruneDeadKittyClients(isGone: { $0 == 101 })
+        settle()
+        XCTAssertTrue(activePills(pet).isEmpty)
+    }
+
+    func testHerdrLookupReadsStructuredErrorsFromStderr() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("hc")
+        let target = SpeechController.HerdrTarget(terminal: "tzz", scope: "launch", socket: "/tmp/core.sock")
+        for kind in ["not_found", "unavailable"] {
+            try "#!/bin/sh\nprintf '%s\\n' '{\"error\":{\"kind\":\"\(kind)\"}}' >&2\nexit 3\n".write(to: executable, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+            let result = SpeechController.herdrIsAlive(target, executable: executable)
+            if kind == "not_found" { XCTAssertEqual(result, false) }
+            else { XCTAssertNil(result) }
+        }
+    }
+
     func testClaudeWorktreeHooksAndDiscoverySharePinnedPane() throws {
         for hookFirst in [false, true] {
             let pet = PetWindow()
@@ -37,14 +132,13 @@ final class SessionLifecycleTests: XCTestCase {
         }
     }
 
-    func testPinnedRowsPairByKittyTabAndRemainWhenClientsExit() throws {
+    func testPinnedRowsPairByKittyTabAndHideWhenAllClientsExit() throws {
         let pet = PetWindow()
         var config = ClawdexConfig(messageVisibility: .none)
         config.pinnedWorkspaces = ["app", "appcopy", "app3", "appcodex"]
         let speech = SpeechController(pet: pet, config: config)
         settle()
-        XCTAssertEqual(activePills(pet).count, 8)
-        XCTAssertTrue(activePills(pet).allSatisfy(\.ignoresMouseEvents))
+        XCTAssertTrue(activePills(pet).isEmpty)
         let clients = [
             KittySessionResolver.Client(window: "12", processID: 102, agent: "codex", root: "/tmp/feature", tabTitle: "○ appcopy"),
             KittySessionResolver.Client(window: "11", processID: 101, agent: "claude", root: "/tmp/kitty-appcopy", tabTitle: "● appcopy")
@@ -65,8 +159,7 @@ final class SessionLifecycleTests: XCTestCase {
         XCTAssertTrue(rows[1].value.allSatisfy { !$0.ignoresMouseEvents })
         speech.reconcileKittySessions([], socket: socket)
         settle()
-        XCTAssertEqual(activePills(pet).count, 8)
-        XCTAssertTrue(activePills(pet).allSatisfy(\.ignoresMouseEvents))
+        XCTAssertTrue(activePills(pet).isEmpty)
         config.showSwitchboard = false
         speech.updateConfig(config)
         settle()

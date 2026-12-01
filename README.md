@@ -70,7 +70,34 @@ a short, tapered gradient trail in a transparent, click-through floating layer
 over the foreground kitty window. It follows mouse positions without capturing
 clicks or keystrokes, and disappears outside kitty or when the pointer stops.
 
-Verify events with `tail -f ~/.clawdex/hook-trail.log` — look for `"agent":"codex"`. If nothing arrives, check `/hooks` for disabled or untrusted hooks and ensure hooks are enabled in your Codex configuration. The shared hook script uses `jq` for structured payload parsing when available, with a basic shell parser as a fallback.
+In Herdr, only sessions in parentless terminals drive Clawdex. Worker terminals
+and Agent-tool subagent events are ignored. The hook classifies a terminal with
+`hc ls --json` once, asynchronously with a one-second deadline, and caches the
+result under `~/.clawdex/cache/herdr-v1/`, keyed by terminal, launch scope and core
+socket. A failed/unknown lookup drops events; remove that terminal's cache file
+to retry. The first allowed event is replayed after classification; concurrent
+events during that lookup are dropped. Sessions outside Herdr keep reporting.
+Herdr classification requires `hc` and `jq`; other sessions retain the basic
+shell parser fallback. Claude's `agent_id` and SubagentStart/Stop identify
+subagents; `agent_type` alone can describe a top-level named agent.
+
+Herdr pills include the terminal address, so two orchestrators in the same
+repository remain distinct. Every three seconds the daemon checks their live
+terminal, parentage, foreground agent and launch scope in the background.
+Ended sessions, workers and reused terminal identities are removed even when
+their pills are lit; an unavailable core is retried. `Stop` keeps a live agent
+ready for the next prompt, while `SessionEnd` removes its pill.
+Kitty clients whose process has exited are removed even if their remote-control
+socket has disappeared. Empty pinned Kitty rows hide once no Kitty clients
+remain. Live interactive sessions outside Herdr continue to work.
+
+Debug trail logging is off by default. Launch an agent with `CLAWDEX_TRAIL=1`
+to opt in, then use `tail -f ~/.clawdex/hook-trail.log`. The daemon writes only
+opted-in events, caps each file at 5 MiB and retains one `.1` backup (10 MiB
+total). Oversized records are skipped. `CLAWDEX_NO_TRAIL=1` overrides the opt-in.
+Logging adds no processes or file-size queries to individual hooks. If events
+are missing, check `/hooks` for disabled or untrusted hooks and ensure hooks are
+enabled in your Codex configuration.
 
 For kitty, enable `allow_remote_control socket-only` and `listen_on unix:${TMPDIR}/kitty` in `kitty.conf`, then restart kitty if these settings are new. Clawdex mirrors readiness onto the session's tab with a `●`/`○` marker and accent color. A local presence check every three seconds registers idle/new/resumed clients without a prompt and removes exited clients. It preserves hook readiness and manually dismissed entries. Codex can share a server across CLI clients, so its hook's inherited window ID may belong to another tab. Clawdex uses kitty's foreground client process, project root, and observed process identity to focus and color the actual tab. If multiple clients in the same project cannot be distinguished, it leaves their tabs unchanged. Failed updates retry on the next presence check or hook.
 

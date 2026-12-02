@@ -28,7 +28,7 @@ final class PetWindow: NSPanel {
     /// Fired after a resize drag settles on a new scale.
     var onScaleChanged: ((CGFloat) -> Void)?
 
-    /// Width reserved for the single pill column, on companionOnLeft only.
+    /// Width of the single pill column (informational; pills flip sides instead of reserving space).
     var companionSideInset: CGFloat = 0
     var companionOnLeft = false
     var companionBottomInset: CGFloat = 0
@@ -39,8 +39,9 @@ final class PetWindow: NSPanel {
         guard let screen = (screen ?? NSScreen.main)?.visibleFrame else { return }
         let floorInset = companionBottomInset > 0 ? CompanionLayout.sideInset(frame) : 0
         let adjusted = CompanionLayout.constrainedPet(frame, screen: screen,
-            left: max(floorInset, companionOnLeft ? companionSideInset : 0),
-            right: max(floorInset, companionOnLeft ? 0 : companionSideInset),
+            // The pill column flips to whichever side has room, so it never
+            // keeps the pet from reaching either screen edge.
+            left: floorInset, right: floorInset,
             bottom: companionBottomInset, top: max(companionSpeechInset, companionSessionInset))
         if adjusted.origin != frame.origin { setFrameOrigin(adjusted.origin) }
     }

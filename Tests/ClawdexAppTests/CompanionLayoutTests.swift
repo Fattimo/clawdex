@@ -49,6 +49,23 @@ final class CompanionLayoutTests: XCTestCase {
         XCTAssertTrue(screen.contains(CompanionLayout.sessionFrame(index: 0, pet: leftStack, onLeft: true)))
     }
 
+    func testPetReachesBothScreenEdgesWithPills() throws {
+        guard let screen = NSScreen.main?.visibleFrame else { throw XCTSkip("needs a display") }
+        let pet = PetWindow()
+        let speech = SpeechController(pet: pet, config: ClawdexConfig(messageVisibility: .none))
+        speech.handle(event: "Stop", narration: nil, transcriptPath: nil,
+            source: "app", root: "/tmp/app", agent: "claude")
+        let pill = try XCTUnwrap(pet.childWindows?.compactMap { $0 as? PillWindow }.first)
+        pet.dragStarted()
+        for x in [screen.minX + 4, screen.maxX - pet.frame.width - 4] {
+            pet.setFrameOrigin(NSPoint(x: x, y: screen.minY + 80))
+            pet.dragMoved(stepDx: 20)
+            XCTAssertEqual(pet.frame.minX, x)
+            XCTAssertTrue(screen.contains(pill.frame))
+        }
+        pet.dragEnded()
+    }
+
     func testMixedAndSingleProvidersFollowHorizontalAndVerticalDrags() throws {
         let visibleScreen = NSScreen.main?.visibleFrame
         let screen = visibleScreen ?? NSRect(x: 0, y: 0, width: 1440, height: 900)

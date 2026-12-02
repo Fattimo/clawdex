@@ -1,0 +1,62 @@
+#!/bin/sh
+# SessionStart preamble for Claude Code sessions running in Herdr terminals.
+# Picks the text by the terminal's role (hc get <HC_TERMINAL_ID>):
+#   orchestrator: no parent and no role label -> the whole AGENTS.local.md
+#   lead:         label role=lead, or name ending in -lead -> everything but "### Orchestrator"
+#   other:        any other terminal with a parent (a worker) -> "### Workers" and reporting
+# Always exits 0 so a failure never blocks a session.
+notes="$HOME/.config/herdr-app/AGENTS.local.md"
+[ -n "$HC_TERMINAL_ID" ] && [ -f "$notes" ] || exit 0
+case "$HC_TERMINAL_ID" in
+  -*|*[!A-Za-z0-9/._-]*) info='{}' ;;
+  *) info=$(hc get --json "$HC_TERMINAL_ID" 2>/dev/null) || info='{}' ;;
+esac
+printf '%s' "$info" | python3 -I -c '
+import json, re, sys
+notes_path = sys.argv[1]
+try:
+    t = json.load(sys.stdin)
+    if not isinstance(t, dict):
+        t = {}
+except ValueError:
+    t = {}
+labels = t.get("labels") if isinstance(t.get("labels"), dict) else {}
+name = t.get("name") if isinstance(t.get("name"), str) else ""
+role, task = labels.get("role"), labels.get("task")
+if role == "lead" or (not role and name.endswith("-lead")):
+    kind = "lead"
+elif t.get("parent") or role:
+    kind = "worker"
+elif t.get("address"):
+    kind = "orchestrator"
+else:
+    kind = "unknown"  # hc lookup failed
+text = open(notes_path, encoding="utf-8").read()
+
+def drop(text, heading):
+    # Remove one "### " subsection (up to the next ## or ### heading).
+    return re.sub(r"(?ms)^" + re.escape(heading) + r"\n.*?(?=^##)", "", text)
+
+def keep(text, headings):
+    parts = re.split(r"(?m)^(?=##)", text)
+    return "".join(p for p in parts if any(p.startswith(h + "\n") or p.startswith(h + " ") for h in headings))
+
+internals = "For Herdr app internals (layouts, mods, keys, hc), read ~/.config/herdr-app/AGENTS.md on demand."
+if kind == "orchestrator":
+    head = "You are the herdr orchestrator running inside the Herdr app (the one parentless Claude Code session, C1). Follow the Orchestrator rules below. " + internals
+    body = text
+elif kind == "lead":
+    who = ("pasture task `" + task + "`") if task else ("the task in your name (" + name + ")")
+    head = ("You are the TASK LEAD for " + who + " inside the Herdr app, not the orchestrator. Follow the Task lead rules below; "
+            "run `report show <task>` first if you are resuming. " + internals)
+    body = drop(text, "### Orchestrator")
+elif kind == "unknown":
+    head = ("You are running inside the Herdr app, but your role (orchestrator, task lead or worker) could not be determined. "
+            "If your launch brief names a role, follow it; otherwise act as the orchestrator only if `hc get $HC_TERMINAL_ID` shows no parent. " + internals)
+    body = text
+else:
+    head = "You are a worker terminal inside the Herdr app, not the orchestrator or a task lead. Follow your brief and the Workers rules below; report only to your lead and to the task."
+    body = keep(text, ("## Three layers", "### Workers", "## Reporting pasture tasks"))
+print(head + "\n\n" + body.strip())
+' "$notes" 2>/dev/null
+exit 0

@@ -1,0 +1,280 @@
+{
+  "id": "root",
+  "type": "column",
+  "children": [
+    {
+      "id": "columns",
+      "type": "row",
+      "children": [
+        {
+          "id": "left",
+          "type": "column",
+          "children": [
+            {
+              "id": "c1",
+              "type": "column",
+              "children": [
+                {
+                  "id": "c1-header",
+                  "type": "block",
+                  "content": {
+                    "mod": "task-lead",
+                    "props": {
+                      "role": "orchestrator",
+                      "terminal": "t99"
+                    }
+                  },
+                  "size": {
+                    "px": 34
+                  },
+                  "window_drag": true
+                },
+                {
+                  "id": "orchestrator",
+                  "type": "block",
+                  "content": {
+                    "terminal": "t99"
+                  }
+                }
+              ],
+              "size": {
+                "weight": 1.399999976158142
+              },
+              "min": 160,
+              "background": "background",
+              "border": {
+                "width": 1,
+                "color": "border"
+              },
+              "radius": 10,
+              "focus": {
+                "border": {
+                  "width": 1,
+                  "color": "accent"
+                }
+              },
+              "resizable": false
+            },
+            {
+              "id": "pr-flow",
+              "type": "block",
+              "content": {
+                "mod": "pr-flow",
+                "props": {
+                  "repo": "owner/repo",
+                  "section": "prs"
+                }
+              },
+              "size": {
+                "weight": 1
+              },
+              "min": 120
+            }
+          ],
+          "size": {
+            "weight": 1.0694818496704102
+          },
+          "min": 360,
+          "gap": 8,
+          "divider": {
+            "width": 1,
+            "color": "#00000000",
+            "hover": "accent"
+          }
+        },
+        {
+          "id": "c2",
+          "type": "column",
+          "children": [
+            {
+              "id": "c2-header",
+              "type": "block",
+              "content": {
+                "mod": "task-lead",
+                "props": {
+                  "role": "header"
+                }
+              },
+              "size": {
+                "px": 34
+              }
+            },
+            {
+              "id": "lead-stack",
+              "type": "stack",
+              "children": [
+                {
+                  "id": "lead-agent",
+                  "type": "block",
+                  "content": {
+                    "terminal": "t2"
+                  }
+                },
+                {
+                  "id": "lead-empty",
+                  "type": "block",
+                  "content": {
+                    "mod": "task-lead",
+                    "props": {
+                      "role": "empty"
+                    }
+                  }
+                }
+              ],
+              "active": "lead-agent"
+            }
+          ],
+          "size": {
+            "weight": 1.330518126487732
+          },
+          "min": 360,
+          "background": "background",
+          "border": {
+            "width": 1,
+            "color": "border"
+          },
+          "radius": 10,
+          "focus": {
+            "border": {
+              "width": 1,
+              "color": "accent"
+            }
+          },
+          "resizable": false
+        },
+        {
+          "id": "boxes",
+          "type": "column",
+          "children": [
+            {
+              "id": "boxes-header",
+              "type": "block",
+              "content": {
+                "mod": "task-lead",
+                "props": {
+                  "role": "boxes"
+                }
+              },
+              "size": {
+                "px": 34
+              }
+            },
+            {
+              "id": "boxes-stack",
+              "type": "stack",
+              "children": [
+                {
+                  "id": "pokebox",
+                  "type": "block",
+                  "content": {
+                    "mod": "task-pasture",
+                    "props": {
+                      "select": true,
+                      "vertical": true
+                    }
+                  },
+                  "background": {
+                    "image": "mods/task-pasture/meadow.png",
+                    "fit": "cover"
+                  }
+                },
+                {
+                  "id": "list",
+                  "type": "block",
+                  "content": {
+                    "mod": "pr-flow",
+                    "props": {
+                      "section": "tasks",
+                      "select": true
+                    }
+                  }
+                }
+              ],
+              "active": "pokebox"
+            }
+          ],
+          "size": {
+            "px": 518
+          },
+          "min": 360,
+          "max": 760,
+          "background": "chrome",
+          "border": {
+            "width": 1,
+            "color": "border"
+          },
+          "radius": 10,
+          "resizable": false
+        }
+      ],
+      "padding": 8,
+      "gap": 8,
+      "divider": {
+        "width": 1,
+        "color": "#00000000",
+        "hover": "accent"
+      }
+    },
+    {
+      "id": "bottom-bar",
+      "type": "row",
+      "children": [
+        {
+          "id": "status",
+          "type": "block",
+          "content": {
+            "mod": "workspace-status"
+          }
+        },
+        {
+          "id": "weekly-quota",
+          "type": "block",
+          "content": {
+            "mod": "weekly-quota"
+          },
+          "size": {
+            "px": 178
+          }
+        },
+        {
+          "id": "caffeinate",
+          "type": "block",
+          "content": {
+            "mod": "caffeinate"
+          },
+          "size": {
+            "px": 148
+          }
+        },
+        {
+          "id": "pr-flow-toggle",
+          "type": "block",
+          "content": {
+            "mod": "pr-flow",
+            "props": {
+              "toggleOnly": true
+            }
+          },
+          "size": {
+            "px": 192
+          }
+        }
+      ],
+      "size": {
+        "px": 28
+      },
+      "resizable": false
+    }
+  ],
+  "background": "canvas",
+  "terminal_padding": [
+    14,
+    12
+  ],
+  "titlebar": "none",
+  "traffic_lights": [
+    12,
+    16
+  ],
+  "preview": "layouts/three-columns.png"
+}

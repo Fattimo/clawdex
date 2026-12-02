@@ -1,0 +1,979 @@
+#!/usr/bin/python3
+"""Local, transactional task reports for the Herdr pasture."""
+import argparse
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import pr_listener
+
+ROOT = Path(__file__).resolve().parents[2]
+STORE = ROOT / "data/task-pasture/reports.sqlite3"
+STATES = {"create": "Planned", "progress": "Working", "resume": "Working", "reopen": "Working",
+          "blocker": "Needs you", "complete": "Completed", "close": "Closed"}
+WORKER_FIELDS = ("role", "name", "session_id", "worktree", "branch", "status")
+CHECK_INTERVAL = 15 * 60
+REPLAYING = False
+BLOCKER_LEASE = 30
+BLOCKER_ATTEMPTS = 3
+PR_FIELDS = "number,updatedAt,state,isDraft,reviewDecision,reviews,comments,mergedAt"
+
+
+def initialize(db, path):
+    if db.execute("PRAGMA user_version").fetchone()[0] == 10:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 10:  # Another reporter migrated while we waited for the lock.
+        db.commit()
+        return
+    if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9):
+        raise ValueError("Unsupported database schema version")
+    existing = db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone()
+    if existing:
+        # A separate reader can back up a consistent snapshot while this connection
+        # holds the writer reservation. Never copy an SQLite file without its WAL.
+        fd, backup = tempfile.mkstemp(prefix=path.name + ".backup-", dir=path.parent)
+        os.close(fd)
+        try:
+            with closing(sqlite3.connect(path, timeout=15)) as source, closing(sqlite3.connect(backup)) as target:
+                source.backup(target)
+        except Exception:
+            Path(backup).unlink(missing_ok=True)
+            raise
+    if version == 9:
+        initialize_blocker_notifications(db)
+        db.execute("PRAGMA user_version=10")
+        db.commit()
+        return
+    if version in (2, 3, 4, 5, 6, 7, 8):
+        if version == 2:
+            initialize_waits(db)
+        if version < 4:
+            initialize_boxes(db)
+        if version < 5:
+            initialize_recurrences(db)
+        initialize_pr_listener(db)
+        initialize_blocker_notifications(db)
+        db.execute("PRAGMA user_version=10")
+        db.commit()
+        return
+    db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL,
+        progress TEXT, blocker TEXT, result TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL, action TEXT NOT NULL,
+        message TEXT NOT NULL, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS workers (
+        task_id TEXT NOT NULL REFERENCES tasks(id), address TEXT NOT NULL,
+        role TEXT, name TEXT, session_id TEXT, worktree TEXT, branch TEXT,
+        status TEXT NOT NULL CHECK(status IN ('active','stopped')),
+        PRIMARY KEY(task_id,address))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS links (
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        type TEXT NOT NULL CHECK(type IN ('pr','doc','issue','other')),
+        url TEXT NOT NULL, label TEXT, PRIMARY KEY(task_id,type,url))""")
+    legacy = ROOT / "shared.json"
+    if not existing and path == STORE and legacy.exists():
+        for item in json.loads(legacy.read_text()).get("task-pasture.tasks", []):
+            inserted = db.execute("INSERT OR IGNORE INTO tasks(id,title,state) VALUES (?,?,?)",
+                                  (item["id"], item["title"], item["state"]))
+            if inserted.rowcount:
+                record(db, item["id"], "import", json.dumps(item, ensure_ascii=False))
+    # Keep old addresses as aliases when a named worker moves terminals. A name
+    # may already occur on several v1 rows: merge metadata in attachment order,
+    # retaining each address and the untouched original rows in the backup.
+    old_workers = db.execute("SELECT * FROM workers ORDER BY rowid").fetchall()
+    db.execute("ALTER TABLE workers RENAME TO workers_v1")
+    db.execute("""CREATE TABLE workers (
+        task_id TEXT NOT NULL REFERENCES tasks(id), worker_key TEXT NOT NULL,
+        address TEXT, role TEXT, name TEXT, session_id TEXT, worktree TEXT, branch TEXT,
+        status TEXT NOT NULL CHECK(status IN ('active','stopped')),
+        PRIMARY KEY(task_id,worker_key))""")
+    db.execute("""CREATE TABLE worker_addresses (
+        task_id TEXT NOT NULL, address TEXT NOT NULL, worker_key TEXT NOT NULL,
+        PRIMARY KEY(task_id,address),
+        FOREIGN KEY(task_id,worker_key) REFERENCES workers(task_id,worker_key))""")
+    for row in old_workers:
+        values = dict(row, worker_key=worker_key(row["name"], row["address"]))
+        db.execute("""INSERT INTO workers
+            (task_id,worker_key,address,role,name,session_id,worktree,branch,status)
+            VALUES (:task_id,:worker_key,:address,:role,:name,:session_id,:worktree,:branch,:status)
+            ON CONFLICT(task_id,worker_key) DO UPDATE SET address=excluded.address,
+            role=COALESCE(excluded.role,workers.role), session_id=COALESCE(excluded.session_id,workers.session_id),
+            worktree=COALESCE(excluded.worktree,workers.worktree), branch=COALESCE(excluded.branch,workers.branch),
+            status=excluded.status""", values)
+        db.execute("INSERT INTO worker_addresses VALUES (:task_id,:address,:worker_key)", values)
+    db.execute("DROP TABLE workers_v1")
+    initialize_waits(db)
+    initialize_boxes(db)
+    initialize_recurrences(db)
+    initialize_pr_listener(db)
+    initialize_blocker_notifications(db)
+    db.execute("PRAGMA user_version=10")
+    db.commit()
+
+
+def blocker_sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def initialize_blocker_notifications(db):
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='blocker_notifications'").fetchone()
+    db.execute("""CREATE TABLE IF NOT EXISTS blocker_notifications (
+        task_id TEXT NOT NULL, blocker_sha TEXT NOT NULL, recipient TEXT NOT NULL,
+        status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at REAL NOT NULL DEFAULT 0,
+        at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(task_id,blocker_sha))""")
+    if not exists:
+        recipient = db.execute("SELECT value FROM report_config WHERE key='pr_default_coordinator'").fetchone()[0]
+        for row in db.execute("SELECT id,blocker FROM tasks WHERE state='Needs you' AND blocker IS NOT NULL"):
+            db.execute("INSERT INTO blocker_notifications(task_id,blocker_sha,recipient,status) VALUES (?,?,?,'baseline')",
+                       (row["id"], blocker_sha(row["blocker"]), recipient))
+
+
+def notify_needs_you(path):
+    """Commit short, bounded delivery leases before hc; reporting never depends on hc."""
+    notifications = []
+    try:
+        with closing(sqlite3.connect(path, timeout=15)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            route = db.execute("SELECT value FROM report_config WHERE key='pr_default_coordinator'").fetchone()
+            recipient = route[0] if route else "t99"
+            now = time.time()
+            tasks = db.execute("SELECT id,blocker FROM tasks WHERE state='Needs you' AND blocker IS NOT NULL").fetchall()
+            lease_until = now + BLOCKER_LEASE + 5 * len(tasks)
+            for task in tasks:
+                identity = (task["id"], blocker_sha(task["blocker"]))
+                row = db.execute("SELECT * FROM blocker_notifications WHERE task_id=? AND blocker_sha=?", identity).fetchone()
+                if row and (row["status"] not in ("failed", "attempted") or row["attempts"] >= BLOCKER_ATTEMPTS or row["next_attempt_at"] > now):
+                    continue
+                attempt = row["attempts"] + 1 if row else 1
+                address = row["recipient"] if row else recipient
+                db.execute("""INSERT INTO blocker_notifications
+                    (task_id,blocker_sha,recipient,status,attempts,next_attempt_at)
+                    VALUES (?,?,?,'attempted',?,?) ON CONFLICT(task_id,blocker_sha)
+                    DO UPDATE SET status='attempted',attempts=excluded.attempts,
+                    next_attempt_at=excluded.next_attempt_at,at=CURRENT_TIMESTAMP""",
+                           (*identity, address, attempt, lease_until))
+                first = next((line.strip() for line in task["blocker"].splitlines() if line.strip()), "")
+                first = " ".join("".join(c if c.isprintable() else " " for c in first).split())[:200]
+                message = "[pasture] task=" + task["id"] + " needs you: " + first
+                notifications.append(dict(identity=identity, recipient=address, message=message, attempt=attempt))
+        for item in notifications:
+            # A resume/close/new blocker after the claim must not send stale attention.
+            with closing(sqlite3.connect(path, timeout=15)) as db:
+                task = db.execute("SELECT state,blocker FROM tasks WHERE id=?", (item["identity"][0],)).fetchone()
+            active = task and task[0] == "Needs you" and task[1] is not None and blocker_sha(task[1]) == item["identity"][1]
+            status = "suppressed"
+            if active:
+                try:
+                    subprocess.run(["hc", "send", item["recipient"], item["message"]],
+                                   check=True, capture_output=True, text=True, timeout=5)
+                    status = "sent"
+                except (OSError, subprocess.SubprocessError):
+                    status = "failed"
+            with closing(sqlite3.connect(path, timeout=15)) as db, db:
+                db.execute("""UPDATE blocker_notifications SET status=?,at=CURRENT_TIMESTAMP
+                    WHERE task_id=? AND blocker_sha=? AND status='attempted' AND attempts=?""",
+                           (status, *item["identity"], item["attempt"]))
+    except (OSError, sqlite3.Error):
+        pass  # A busy store or failed acknowledgement must not break a report.
+    return notifications
+
+
+def initialize_pr_listener(db):
+    db.execute("CREATE TABLE IF NOT EXISTS report_config(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO report_config VALUES ('pr_default_coordinator','t19')")
+    db.execute("""CREATE TABLE IF NOT EXISTS pr_deliveries (
+        pr TEXT NOT NULL, event_key TEXT NOT NULL, task_id TEXT NOT NULL,
+        recipient TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL,
+        at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(pr,event_key))""")
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(pr_deliveries)")}
+    for name, definition in (("attempts", "INTEGER NOT NULL DEFAULT 0"),
+                             ("next_attempt_at", "REAL NOT NULL DEFAULT 0"),
+                             ("fallback_recipient", "TEXT"),
+                             ("fallback_used", "INTEGER NOT NULL DEFAULT 0")):
+        if name not in columns:
+            db.execute("ALTER TABLE pr_deliveries ADD COLUMN " + name + " " + definition)
+    db.execute("""CREATE TABLE IF NOT EXISTS pr_preferences (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id), enabled INTEGER NOT NULL DEFAULT 1)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS pr_watches (
+        task_id TEXT NOT NULL REFERENCES tasks(id), target TEXT NOT NULL,
+        terminal INTEGER NOT NULL DEFAULT 0, draft INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(task_id,target))""")
+    if "draft" not in {row["name"] for row in db.execute("PRAGMA table_info(pr_watches)")}:
+        db.execute("ALTER TABLE pr_watches ADD COLUMN draft INTEGER NOT NULL DEFAULT 0")
+    db.execute("""CREATE TABLE IF NOT EXISTS pr_seen (
+        task_id TEXT NOT NULL REFERENCES tasks(id), target TEXT NOT NULL, event_key TEXT NOT NULL,
+        PRIMARY KEY(task_id,target,event_key))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS pr_events (
+        seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), payload TEXT NOT NULL,
+        pending INTEGER NOT NULL DEFAULT 1, delivered INTEGER NOT NULL DEFAULT 0,
+        at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    # Delivered v6 records may exist on several tasks for one PR. Never replay
+    # any of them after this global delivery migration.
+    for row in db.execute("SELECT task_id,payload FROM pr_events WHERE delivered=1 ORDER BY seq"):
+        event = json.loads(row["payload"])
+        db.execute("INSERT OR IGNORE INTO pr_deliveries(pr,event_key,task_id,recipient,status,payload) VALUES (?,?,?,'legacy','sent',?)",
+                   (event["pr"], event["key"], row["task_id"], row["payload"]))
+
+
+def initialize_boxes(db):
+    db.execute("ALTER TABLE tasks ADD COLUMN box TEXT")
+    # Retain first-seen casing even when every task leaves a box. Python's
+    # casefold handles Unicode names, unlike SQLite's ASCII-only NOCASE.
+    db.execute("CREATE TABLE boxes(box_key TEXT PRIMARY KEY, name TEXT NOT NULL)")
+
+
+def initialize_recurrences(db):
+    db.execute("""CREATE TABLE recurrences (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+        frequency TEXT NOT NULL CHECK(frequency IN ('daily','weekly')),
+        at TEXT NOT NULL, weekday INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6),
+        timezone TEXT NOT NULL, waiting_on TEXT NOT NULL, next_at TEXT NOT NULL,
+        last_fired_at TEXT)""")
+
+
+def recurrence_zone(name):
+    if name == "local" or name.startswith("file:"):
+        path = "/etc/localtime" if name == "local" else name[5:]
+        with open(path, "rb") as source:
+            return ZoneInfo.from_file(source, key=name)
+    return ZoneInfo(name)
+
+
+def local_zone_name():
+    name = os.environ.get("TZ", "").lstrip(":")
+    if not name:
+        path = str(Path("/etc/localtime").resolve())
+        name = path.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in path else "local"
+    elif name.startswith("/"):
+        name = "file:" + name
+    try:
+        recurrence_zone(name)
+    except (OSError, ValueError, ZoneInfoNotFoundError) as error:
+        raise ValueError("Unable to load local time zone: " + name) from error
+    return name
+
+
+def clock_time(value):
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+        raise ValueError("Use --at HH:MM in local time")
+    return datetime.strptime(value, "%H:%M").time()
+
+
+def wall_occurrence(day, at, zone):
+    wall = datetime.combine(day, clock_time(at))
+    # A spring gap moves to its first valid local minute. During a fall fold,
+    # always use the first occurrence, never a second reminder that same date.
+    for minute in range(24 * 60 + 1):
+        candidate = wall + timedelta(minutes=minute)
+        valid = []
+        for fold in (0, 1):
+            instant = candidate.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+            if instant.astimezone(zone).replace(tzinfo=None) == candidate:
+                valid.append(instant)
+        if valid:
+            return min(valid)
+    raise ValueError("No valid local time for recurring reminder")
+
+
+def next_occurrence(rule, after):
+    if after.tzinfo is None:
+        raise ValueError("Recurrence calculation requires a timezone-aware instant")
+    zone = recurrence_zone(rule["timezone"])
+    day = after.astimezone(zone).date()
+    if rule["frequency"] == "weekly":
+        day += timedelta(days=(rule["weekday"] - day.weekday()) % 7)
+    instant = wall_occurrence(day, rule["at"], zone)
+    if instant <= after:
+        day += timedelta(days=7 if rule["frequency"] == "weekly" else 1)
+        instant = wall_occurrence(day, rule["at"], zone)
+    return instant
+
+
+def arm_recurrence(db, task_id, message, every=None, at=None):
+    row = db.execute("SELECT * FROM recurrences WHERE task_id=?", (task_id,)).fetchone()
+    rule = dict(row) if row else None
+    now = datetime.now(timezone.utc)
+    if every:
+        name = local_zone_name()
+        rule = dict(task_id=task_id, frequency=every, at=at or "09:00", timezone=name,
+                    weekday=rule["weekday"] if rule and rule["frequency"] == every else now.astimezone(recurrence_zone(name)).weekday(),
+                    next_at=None, last_fired_at=rule["last_fired_at"] if rule else None)
+    if rule is None:
+        return None
+    rule["waiting_on"] = message
+    if (not rule["next_at"] or datetime.fromisoformat(rule["next_at"]) <= now
+            or rule["last_fired_at"] and datetime.fromisoformat(rule["last_fired_at"]) >= datetime.fromisoformat(rule["next_at"])):
+        rule["next_at"] = next_occurrence(rule, now).isoformat()
+    db.execute("""INSERT INTO recurrences(task_id,frequency,at,weekday,timezone,waiting_on,next_at,last_fired_at)
+        VALUES (:task_id,:frequency,:at,:weekday,:timezone,:waiting_on,:next_at,:last_fired_at)
+        ON CONFLICT(task_id) DO UPDATE SET frequency=excluded.frequency,at=excluded.at,weekday=excluded.weekday,
+        timezone=excluded.timezone,waiting_on=excluded.waiting_on,next_at=excluded.next_at,last_fired_at=excluded.last_fired_at""", rule)
+    return rule
+
+
+def change_box(db, task_id, before, name):
+    name = name.strip() if name is not None else ""
+    after = None
+    if name:
+        key = name.casefold()
+        db.execute("INSERT OR IGNORE INTO boxes(box_key,name) VALUES (?,?)", (key, name))
+        after = db.execute("SELECT name FROM boxes WHERE box_key=?", (key,)).fetchone()[0]
+    if before != after:
+        db.execute("UPDATE tasks SET box=? WHERE id=?", (after, task_id))
+        record(db, task_id, "box", json.dumps(dict(before=dict(box=before), after=dict(box=after)), ensure_ascii=False))
+
+
+def initialize_waits(db):
+    db.execute("""CREATE TABLE waits (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id), generation TEXT NOT NULL,
+        waiting_on TEXT NOT NULL, started_at TEXT NOT NULL, last_checked_at TEXT)""")
+    db.execute("""CREATE TABLE wake_conditions (
+        id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES waits(task_id) ON DELETE CASCADE,
+        type TEXT NOT NULL CHECK(type IN ('until','pr','flag','slack')), target TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','fired','unknown','sweep')), baseline TEXT,
+        UNIQUE(task_id,type,target))""")
+    db.execute("""CREATE TABLE report_checks (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_started REAL NOT NULL,
+        last_checked_at TEXT)""")
+    db.execute("INSERT INTO report_checks VALUES (1,0,NULL)")
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def local_deadline(value):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?", value):
+        raise ValueError("Use --until YYYY-MM-DD or YYYY-MM-DDTHH:MM in local time")
+    return datetime.fromisoformat(value)
+
+
+def pr_target(value):
+    if value.isdecimal():
+        value = "owner/repo#" + value
+    elif value.startswith("https://"):
+        url = urlsplit(value)
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/pull/([0-9]+)/?", url.path)
+        if url.netloc != "github.com" or not match:
+            raise ValueError("Use a github.com PR URL")
+        value = match[1] + "/" + match[2] + "#" + match[3]
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)", value)
+    if not match or int(match[2]) < 1:
+        raise ValueError("Use a PR number, owner/repo#number or GitHub PR URL")
+    return match[1] + "#" + str(int(match[2]))
+
+
+def pr_snapshot(target):
+    repo, number = target.rsplit("#", 1)
+    try:
+        result = subprocess.run(["gh", "pr", "view", number, "--repo", repo, "--json", PR_FIELDS],
+                                capture_output=True, text=True, check=True, timeout=5)
+        data = json.loads(result.stdout)
+        if (not isinstance(data, dict) or data.get("state") not in ("OPEN", "CLOSED", "MERGED")
+                or not isinstance(data.get("updatedAt"), str)
+                or not isinstance(data.get("reviewDecision"), str)
+                or any(not isinstance(data.get(key), list) or any(not isinstance(item, dict) for item in data[key])
+                       for key in ("reviews", "comments"))):
+            return None
+        return data
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
+def prepare_wait(args):
+    if args.at is not None:
+        if not args.every:
+            raise ValueError("--at requires --every daily or weekly")
+        clock_time(args.at)
+    conditions = []
+    for kind in ("until", "pr", "flag", "slack"):
+        for target in getattr(args, kind):
+            if kind == "until":
+                local_deadline(target)
+            elif kind == "pr":
+                target = pr_target(target)
+            elif not target.strip() or any(c.isspace() for c in target):
+                raise ValueError("Wait targets must be nonempty and contain no whitespace")
+            elif kind == "slack" and not re.fullmatch(r"[A-Za-z0-9_#.-]+/p?[0-9]+(?:\.[0-9]+)?", target):
+                raise ValueError("Use --slack CHANNEL/pTIMESTAMP")
+            if any(c["type"] == kind and c["target"] == target for c in conditions):
+                continue
+            conditions.append(dict(type=kind, target=target, baseline=None,
+                                   status="sweep" if kind in ("flag", "slack") else "pending"))
+    # Capture a start timestamp before any remote call so intervening reviews
+    # and comments can still be recognized if a baseline request fails.
+    started_at = utc_now()
+    for condition in conditions:
+        if condition["type"] == "pr":
+            condition["baseline"] = pr_snapshot(condition["target"])
+            if condition["baseline"] is None:
+                condition["status"] = "unknown"
+    return dict(generation=uuid4().hex, started_at=started_at, conditions=conditions)
+
+
+def pr_reason(target, baseline, current, started_at):
+    if current.get("isDraft") and current["state"] == "OPEN":
+        return None
+    label = "#" + target.rsplit("#", 1)[1] if target.startswith("owner/repo#") else target
+    if current["state"] in ("MERGED", "CLOSED"):
+        return label + " " + current["state"].lower()
+    if baseline and current["reviewDecision"] != baseline["reviewDecision"]:
+        decision = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested",
+                    "REVIEW_REQUIRED": "review required"}.get(current["reviewDecision"], "review decision changed")
+        return label + " " + decision
+    for kind, date_key, text in (("reviews", "submittedAt", "new review"), ("comments", "createdAt", "new comment")):
+        old = {item.get("id") or json.dumps(item, sort_keys=True) for item in (baseline or {}).get(kind, [])}
+        for item in current[kind]:
+            identity = item.get("id") or json.dumps(item, sort_keys=True)
+            if baseline and identity not in old:
+                return label + " " + text
+            if baseline is None and item.get(date_key):
+                try:
+                    if datetime.fromisoformat(item[date_key].replace("Z", "+00:00")) > datetime.fromisoformat(started_at):
+                        return label + " " + text
+                except (ValueError, TypeError):
+                    pass
+    return None
+
+
+def check_lock(path):
+    fd = os.open(str(path) + ".check.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def check_waits(path, inherited_fd=None):
+    fd = inherited_fd if inherited_fd is not None else check_lock(path)
+    if fd is None:
+        return dict(fired=[], sweep=[], busy=True)
+    try:
+        with closing(sqlite3.connect(path, timeout=15)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE report_checks SET last_started=? WHERE singleton=1", (time.time(),))
+            waits = [dict(row) for row in db.execute("SELECT w.* FROM waits w JOIN tasks t ON t.id=w.task_id WHERE t.state='Waiting'")]
+            for wait in waits:
+                wait["conditions"] = [dict(row) for row in db.execute("SELECT * FROM wake_conditions WHERE task_id=? ORDER BY id", (wait["task_id"],))]
+                row = db.execute("SELECT * FROM recurrences WHERE task_id=?", (wait["task_id"],)).fetchone()
+                wait["recurrence"] = dict(row) if row else None
+                wait["pr_enabled"] = pr_listener.pr_enabled(db, wait["task_id"])
+        cache = {}
+        listener = pr_listener.poll_prs(path, sys.modules[__name__], snapshot_cache=cache)
+        watched_targets = set(cache)
+        ready_baselines = {(item["id"], pr_target(item["pr"])) for item in listener["baselined"] if item.get("reason") == "ready"}
+        fired, sweep = [], []
+        for wait in waits:
+            reasons = []
+            rule = wait["recurrence"]
+            recurring_due = rule is not None and datetime.now(timezone.utc) >= datetime.fromisoformat(rule["next_at"])
+            if recurring_due:
+                reasons.append(rule["frequency"] + " reminder at " + rule["at"])
+            for condition in wait["conditions"]:
+                kind, target = condition["type"], condition["target"]
+                reason = None
+                status = "sweep" if kind in ("flag", "slack") else "pending"
+                if kind == "until" and datetime.now() >= local_deadline(target):
+                    reason = local_deadline(target).strftime("%b %d").replace(" 0", " ") + " reached"
+                elif kind == "pr":
+                    if not wait["pr_enabled"]:
+                        condition["status"] = "pending"
+                        continue
+                    if target not in cache:
+                        cache[target] = pr_snapshot(target)
+                    current = cache[target]
+                    if current is None:
+                        status = "unknown"
+                    else:
+                        baseline = json.loads(condition["baseline"]) if condition["baseline"] else None
+                        # Linked PR feedback is handled by the listener's ID baseline.
+                        # Keep legacy review-decision/approval and terminal wake behavior.
+                        wake_snapshot = dict(current, comments=[], reviews=[review for review in current["reviews"]
+                            if review["state"] == "APPROVED" and pr_listener.feedback_allowed(review, current["_viewer"])]) if target in watched_targets else current
+                        became_ready = (wait["task_id"], target) in ready_baselines or baseline and baseline.get("isDraft") and not current.get("isDraft")
+                        reason = None if became_ready else pr_reason(target, baseline, wake_snapshot, wait["started_at"])
+                        if baseline is None or became_ready or current.get("isDraft"):
+                            condition["baseline"] = json.dumps(current)
+                condition["status"] = "fired" if reason else status
+                if reason:
+                    reasons.append(reason)
+            checked_at = utc_now()
+            with closing(sqlite3.connect(path, timeout=15)) as db, db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("BEGIN IMMEDIATE")
+                current = db.execute("SELECT w.generation FROM waits w JOIN tasks t ON t.id=w.task_id WHERE t.state='Waiting' AND w.task_id=?", (wait["task_id"],)).fetchone()
+                if not current or current[0] != wait["generation"]:
+                    continue  # A user resumed or replaced this wait during gh.
+                db.execute("UPDATE waits SET last_checked_at=? WHERE task_id=?", (checked_at, wait["task_id"]))
+                if recurring_due:
+                    db.execute("UPDATE recurrences SET last_fired_at=? WHERE task_id=?", (checked_at, wait["task_id"]))
+                for condition in wait["conditions"]:
+                    db.execute("UPDATE wake_conditions SET status=?,baseline=? WHERE id=?",
+                               (condition["status"], condition["baseline"], condition["id"]))
+                if reasons:
+                    reason = "Waiting ended: " + "; ".join(reasons)
+                    db.execute("UPDATE tasks SET state='Needs you',blocker=? WHERE id=?", (reason, wait["task_id"]))
+                    record(db, wait["task_id"], "wait-ended", reason)
+                    fired.append(dict(id=wait["task_id"], reason=reason))
+                elif not rule and all(c["type"] in ("flag", "slack") for c in wait["conditions"]):
+                    sweep.append(dict(id=wait["task_id"], waiting_on=wait["waiting_on"],
+                                      wake_conditions=[{key: c[key] for key in ("type", "target", "status")} for c in wait["conditions"]]))
+        checked_at = utc_now()
+        with closing(sqlite3.connect(path, timeout=15)) as db, db:
+            db.execute("UPDATE report_checks SET last_checked_at=? WHERE singleton=1", (checked_at,))
+        notify_needs_you(path)
+        return dict(fired=fired, sweep=sweep, busy=False, last_checked_at=checked_at, **listener)
+    finally:
+        os.close(fd)
+
+
+def opportunistic_check(path):
+    """Nonblocking lock/SQLite claim; inherit the lock across detached spawn."""
+    fd = None
+    try:
+        fd = check_lock(path)
+        if fd is None:
+            return
+        with closing(sqlite3.connect(path, timeout=0)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            started = db.execute("SELECT last_started FROM report_checks WHERE singleton=1").fetchone()[0]
+            if time.time() - started < CHECK_INTERVAL:
+                return
+            db.execute("UPDATE report_checks SET last_started=? WHERE singleton=1", (time.time(),))
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--db", str(path),
+                              "check", "--json", "--lock-fd", str(fd)], pass_fds=(fd,),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
+            with closing(sqlite3.connect(path, timeout=0)) as db, db:
+                db.execute("UPDATE report_checks SET last_started=? WHERE singleton=1", (started,))
+    except (OSError, sqlite3.Error):
+        pass  # A busy DB or unavailable process launcher must not break list.
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def worker_key(name, address):
+    return "name:" + name if name else "address:" + address
+
+
+def hc_terminals(*options):
+    """None means unavailable, never an empty (confirmed stopped) inventory."""
+    try:
+        result = subprocess.run(["hc", "ls", "--json", *options], capture_output=True,
+                                text=True, timeout=3, check=True)
+        terminals = json.loads(result.stdout)["terminals"]
+        if not isinstance(terminals, list) or any(
+                not isinstance(t, dict) or not isinstance(t.get("address"), str)
+                or not isinstance(t.get("state"), str)
+                or (t.get("name") is not None and not isinstance(t["name"], str))
+                or ("labels" in t and not isinstance(t["labels"], dict)) for t in terminals):
+            return None
+        return terminals
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+
+
+def metadata(db, task):
+    wait = db.execute("SELECT waiting_on,last_checked_at FROM waits WHERE task_id=?", (task["id"],)).fetchone()
+    latest = db.execute("SELECT seq,at FROM events WHERE task_id=? ORDER BY seq DESC LIMIT 1", (task["id"],)).fetchone()
+    rule = db.execute("SELECT * FROM recurrences WHERE task_id=?", (task["id"],)).fetchone()
+    conditions = [dict(row) for row in db.execute(
+        "SELECT type,target,status FROM wake_conditions WHERE task_id=? ORDER BY id", (task["id"],))]
+    recurrence = None
+    if rule:
+        recurrence = dict(every=rule["frequency"], **{key: rule[key] for key in ("at", "weekday", "timezone", "next_at", "last_fired_at")})
+        if wait:
+            fired = rule["last_fired_at"] and datetime.fromisoformat(rule["last_fired_at"]) >= datetime.fromisoformat(rule["next_at"])
+            conditions.append(dict(type="every", target=rule["frequency"], status="fired" if fired else "pending", next_at=rule["next_at"]))
+    return dict(task, latest_report_at=latest["at"] if latest else None,
+                latest_report_seq=latest["seq"] if latest else None,
+                waiting=task["state"] == "Waiting", waiting_on=wait["waiting_on"] if wait else None,
+                last_checked_at=wait["last_checked_at"] if wait else None,
+                wake_conditions=conditions, recurrence=recurrence,
+                pr_watch=pr_listener.pr_enabled(db, task["id"]),
+                pending_pr_events=[dict(json.loads(row["payload"]), seq=row["seq"], at=row["at"])
+                    for row in db.execute("SELECT * FROM pr_events WHERE task_id=? AND pending=1 ORDER BY seq", (task["id"],))],
+                workers=[dict(row) for row in db.execute(
+        "SELECT address,role,name,session_id,worktree,branch,status FROM workers WHERE task_id=? ORDER BY rowid",
+        (task["id"],))], links=[dict(row) for row in db.execute(
+        "SELECT type,url,label FROM links WHERE task_id=? ORDER BY rowid", (task["id"],))])
+
+
+def worker_live_status(terminal):
+    if not terminal or terminal["state"] != "live":
+        return "stopped"
+    status = terminal.get("status")
+    if isinstance(status, dict):
+        status = status.get("state")
+    if status == "working":
+        return "working"
+    if status in ("done", "idle", "blocked", "waiting", "waiting_for_input"):
+        return "idle"
+    return "unknown"
+
+
+def liveness(task, terminals):
+    workers = task["workers"]
+    # Some hc versions omit labels from the unfiltered summary. Ask hc to
+    # filter on the server rather than guessing task ownership from a name.
+    if terminals is None:
+        labeled = None
+    elif all("labels" in terminal for terminal in terminals):
+        labeled = [t for t in terminals if t["labels"].get("task") == task["id"]]
+    else:
+        labeled = hc_terminals("--label", "task=" + task["id"])
+    known = (terminals or []) + (labeled or [])
+    for worker in workers:
+        matches = [t for t in known if (t.get("name") == worker["name"] if worker["name"]
+                                       else t["address"] == worker["address"])]
+        live = next((t for t in matches if t["state"] == "live"), None)
+        worker["live_status"] = "unknown" if terminals is None else worker_live_status(live)
+        if live:
+            worker["address"] = live["address"]
+            worker["name"] = live.get("name") or worker["name"]
+    for terminal in labeled or []:
+        if terminal["state"] != "live":
+            continue
+        if any((w["name"] == terminal.get("name") if terminal.get("name")
+                else w["address"] == terminal["address"]) for w in workers):
+            continue
+        name = terminal.get("name")
+        role = terminal.get("labels", {}).get("role")
+        if not role and name and name.startswith(task["id"] + "-"):
+            role = name[len(task["id"]) + 1:]
+        workers.append(dict(address=terminal["address"], role=role, name=name,
+                            session_id=None, worktree=None, branch=None,
+                            status="active", live_status=worker_live_status(terminal)))
+    working = any(w["live_status"] == "working" for w in workers)
+    unknown = terminals is None or labeled is None or any(w["live_status"] == "unknown" for w in workers)
+    idle_review = not working and not unknown and any(w["live_status"] == "idle" for w in workers)
+    in_flight = False if task["state"] == "Closed" else True if working else None if unknown else False
+    pr_attention = bool(task.get("pending_pr_events")) and task["state"] not in ("Closed", "Completed")
+    attention = pr_attention or task["state"] not in ("Closed", "Waiting") and (task["blocker"] is not None or idle_review and task["state"] != "Completed")
+    bucket = ("closed" if task["state"] == "Closed" else "needs_you" if attention else "ready_for_review" if task["state"] == "Completed"
+              else "in_flight" if working else "waiting" if task["state"] == "Waiting" else "stalled")
+    return dict(task,
+                bucket=bucket, worker_counts={status: sum(w["live_status"] == status for w in workers)
+                                              for status in ("working", "idle", "stopped", "unknown")},
+                needs_you=pr_attention or task["state"] not in ("Closed", "Waiting") and (task["blocker"] is not None or task["state"] == "Completed" or idle_review),
+                in_flight=in_flight,
+                stalled=(None if in_flight is None else not in_flight and not idle_review) if task["state"] in ("Planned", "Working") and not pr_attention else False)
+
+
+def change_metadata(db, args):
+    if args.action == "worker":
+        if not args.address.strip() or any(c.isspace() for c in args.address):
+            raise ValueError("Worker address must be nonempty and contain no whitespace")
+        row = db.execute("SELECT * FROM workers WHERE task_id=? AND name=?",
+                         (args.id, args.address)).fetchone()
+        # --name supports the original 'ADDRESS --name NAME' syntax.
+        if args.name:
+            row = db.execute("SELECT * FROM workers WHERE task_id=? AND name=?",
+                             (args.id, args.name)).fetchone() or row
+        if not row:
+            row = db.execute("""SELECT w.* FROM workers w JOIN worker_addresses a
+                USING(task_id,worker_key) WHERE a.task_id=? AND a.address=?""",
+                             (args.id, args.address)).fetchone()
+        if not row and args.operation != "attach":
+            raise ValueError("Unknown worker name or address")
+        before = {key: row[key] for key in ("task_id", "address", *WORKER_FIELDS)} if row else None
+        after = before.copy() if before else dict(task_id=args.id, address=None,
+                                                 **dict.fromkeys(WORKER_FIELDS))
+        if not row:
+            # Old address-only commands remain valid. Named workers can attach
+            # before their terminal address is known.
+            if args.name is not None or re.fullmatch(r"(?:[^/\s]+/)?t[0-9a-z]+", args.address):
+                after["address"] = args.address
+            else:
+                after["name"] = args.address
+        if args.terminal_address is not None:
+            after["address"] = args.terminal_address or None
+        elif args.name and args.address != args.name:
+            after["address"] = args.address
+        for field in WORKER_FIELDS:
+            value = getattr(args, field, None)
+            if value is not None:
+                after[field] = value or None
+        if args.operation == "attach":
+            after["status"] = "active"
+        elif args.operation == "stop":
+            after["status"] = "stopped"
+        if before == after:
+            return
+        for field in ("name", "address"):
+            value = after[field]
+            if value is not None and (not value.strip() or any(c.isspace() for c in value)):
+                raise ValueError("Worker " + field + " must contain no whitespace")
+        if not after["name"] and not after["address"]:
+            raise ValueError("A worker needs a name or legacy address")
+        key = worker_key(after["name"], after["address"])
+        db.execute("""INSERT INTO workers(task_id,worker_key,address,role,name,session_id,worktree,branch,status)
+            VALUES (:task_id,:worker_key,:address,:role,:name,:session_id,:worktree,:branch,:status)
+            ON CONFLICT(task_id,worker_key) DO UPDATE SET address=excluded.address,role=excluded.role,name=excluded.name,
+            session_id=excluded.session_id,worktree=excluded.worktree,branch=excluded.branch,status=excluded.status""", dict(after, worker_key=key))
+        if row and row["worker_key"] != key:
+            db.execute("UPDATE worker_addresses SET worker_key=? WHERE task_id=? AND worker_key=?",
+                       (key, args.id, row["worker_key"]))
+            db.execute("DELETE FROM workers WHERE task_id=? AND worker_key=?", (args.id, row["worker_key"]))
+        if after["address"]:
+            db.execute("""INSERT INTO worker_addresses VALUES (?,?,?)
+                ON CONFLICT(task_id,address) DO UPDATE SET worker_key=excluded.worker_key""", (args.id, after["address"], key))
+    else:
+        url = urlsplit(args.url)
+        if url.scheme not in ("http", "https") or not url.hostname or any(c.isspace() for c in args.url):
+            raise ValueError("Link URL must be an http or https URL without whitespace")
+        row = db.execute("SELECT * FROM links WHERE task_id=? AND type=? AND url=?",
+                         (args.id, args.type, args.url)).fetchone()
+        before = dict(row) if row else None
+        after = None
+        if args.operation == "remove":
+            if not before:
+                return
+            db.execute("DELETE FROM links WHERE task_id=? AND type=? AND url=?", (args.id, args.type, args.url))
+        else:
+            after = dict(task_id=args.id, type=args.type, url=args.url,
+                         label=args.label if args.label is not None else (before["label"] if before else None))
+            after["label"] = after["label"] or None
+            if before == after:
+                return
+            db.execute("""INSERT INTO links(task_id,type,url,label) VALUES (:task_id,:type,:url,:label)
+                ON CONFLICT(task_id,type,url) DO UPDATE SET label=excluded.label""", after)
+    record(db, args.id, args.action + "-" + args.operation,
+           json.dumps(dict(before=before, after=after), ensure_ascii=False))
+
+
+def record(db, task_id, action, message):
+    db.execute("INSERT INTO events(task_id, action, message) VALUES (?, ?, ?)",
+               (task_id, action, message))
+
+
+def run(args):
+    path = Path(args.db).expanduser().resolve()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    prepared = prepare_wait(args) if args.action == "wait" else None
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        initialize(db, path)
+        if args.action in ("check", "listen"):
+            return None
+
+        if args.action == "pr-config":
+            db.execute("BEGIN IMMEDIATE")
+            if args.coordinator is not None:
+                if not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)?t[0-9a-z]+", args.coordinator):
+                    raise ValueError("Use one hc terminal address as coordinator")
+                db.execute("UPDATE report_config SET value=? WHERE key='pr_default_coordinator'", (args.coordinator,))
+            return dict(default_coordinator=db.execute("SELECT value FROM report_config WHERE key='pr_default_coordinator'").fetchone()[0])
+        db.execute("BEGIN" if args.action in ("show", "list") else "BEGIN IMMEDIATE")
+        if args.action == "list":
+            return [metadata(db, row) for row in db.execute("SELECT * FROM tasks ORDER BY rowid")]
+        task = db.execute("SELECT * FROM tasks WHERE id=?", (args.id,)).fetchone()
+        if args.action == "create":
+            if task:
+                # Renames change the current title; the original create event
+                # is history, not the identity used for idempotent retries.
+                if task["title"] != args.message:
+                    raise ValueError("ID already belongs to another title")
+                return args.id
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,95}", args.id):
+                raise ValueError("Use a lowercase task ID of up to 96 letters, digits, underscores or hyphens")
+            db.execute("INSERT INTO tasks(id,title,state) VALUES (?,?,'Planned')", (args.id, args.message))
+        elif not task:
+            raise ValueError("Unknown task ID")
+        elif args.action == "show":
+            history = db.execute("SELECT seq, at, action, message FROM events WHERE task_id=? ORDER BY seq",
+                                 (args.id,))
+            return dict(metadata(db, task), history=[dict(row) for row in history])
+        elif args.action in ("worker", "link"):
+            change_metadata(db, args)
+            return args.id
+        elif args.action == "pr-watch":
+            enabled = int(args.mode == "on")
+            if pr_listener.pr_enabled(db, args.id) != bool(enabled):
+                db.execute("INSERT INTO pr_preferences VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET enabled=excluded.enabled", (args.id, enabled))
+                record(db, args.id, "pr-watch", args.mode)
+            return args.id
+        elif args.action == "box":
+            change_box(db, args.id, task["box"], args.box_name)
+            return args.id
+        elif args.action == "rename":
+            title = args.new_title.strip()
+            if not title:
+                raise ValueError("A nonempty title is required")
+            if title != task["title"]:
+                db.execute("UPDATE tasks SET title=? WHERE id=?", (title, args.id))
+                record(db, args.id, "rename", json.dumps(
+                    dict(before=dict(title=task["title"]), after=dict(title=title)), ensure_ascii=False))
+            return args.id
+        elif args.action == "wait":
+            db.execute("UPDATE pr_events SET pending=0 WHERE task_id=?", (args.id,))
+            if task["state"] == "Closed":
+                raise ValueError("Task already closed")
+            if args.no_repeat:
+                db.execute("DELETE FROM recurrences WHERE task_id=?", (args.id,))
+            rule = arm_recurrence(db, args.id, args.message, args.every, args.at)
+            db.execute("UPDATE tasks SET state='Waiting',blocker=NULL,result=NULL WHERE id=?", (args.id,))
+            db.execute("DELETE FROM waits WHERE task_id=?", (args.id,))
+            db.execute("INSERT INTO waits(task_id,generation,waiting_on,started_at) VALUES (?,?,?,?)",
+                       (args.id, prepared["generation"], args.message, prepared["started_at"]))
+            for condition in prepared["conditions"]:
+                db.execute("INSERT INTO wake_conditions(task_id,type,target,status,baseline) VALUES (?,?,?,?,?)",
+                           (args.id, condition["type"], condition["target"], condition["status"],
+                            json.dumps(condition["baseline"]) if condition["baseline"] is not None else None))
+            record(db, args.id, "wait", json.dumps(dict(waiting_on=args.message, recurrence=rule, **prepared), ensure_ascii=False))
+            return args.id
+        elif args.action == "complete" and db.execute("SELECT 1 FROM recurrences WHERE task_id=?", (args.id,)).fetchone():
+            if task["state"] in ("Closed", "Completed"):
+                raise ValueError("Task already " + task["state"].lower())
+            db.execute("UPDATE pr_events SET pending=0 WHERE task_id=?", (args.id,))
+            message = db.execute("SELECT waiting_on FROM recurrences WHERE task_id=?", (args.id,)).fetchone()[0]
+            rule = arm_recurrence(db, args.id, message)
+            db.execute("UPDATE tasks SET state='Waiting',blocker=NULL,result=? WHERE id=?", (args.message, args.id))
+            db.execute("DELETE FROM waits WHERE task_id=?", (args.id,))
+            db.execute("INSERT INTO waits(task_id,generation,waiting_on,started_at) VALUES (?,?,?,?)",
+                       (args.id, uuid4().hex, message, utc_now()))
+            record(db, args.id, "complete", args.message)
+            record(db, args.id, "wait-rearm", json.dumps(rule, ensure_ascii=False))
+            return args.id
+        else:
+            action = args.action
+            if action == "reopen" and task["state"] not in ("Completed", "Closed"):
+                raise ValueError("Only a completed or closed task can be reopened")
+            if action != "reopen" and (task["state"] == "Closed" or (task["state"] == "Completed" and action != "close")):
+                raise ValueError("Task already " + task["state"].lower())
+            state = STATES[action]
+            if action == "progress" and task["state"] == "Needs you":
+                state = "Needs you"
+            db.execute("""UPDATE tasks SET state=?,
+                progress=CASE WHEN ? IN ('progress','resume','reopen') THEN ? ELSE progress END,
+                blocker=CASE WHEN ?='blocker' THEN ? WHEN ? IN ('resume','reopen','complete') THEN NULL ELSE blocker END,
+                result=CASE WHEN ?='complete' THEN ? WHEN ?='reopen' THEN NULL ELSE result END WHERE id=?""",
+                       (state, action, args.message, action, args.message, action, action, args.message, action, args.id))
+            db.execute("DELETE FROM waits WHERE task_id=?", (args.id,))
+            if action == "close":
+                db.execute("DELETE FROM recurrences WHERE task_id=?", (args.id,))
+        if args.action in ("resume", "reopen", "complete", "close"):
+            db.execute("UPDATE pr_events SET pending=0 WHERE task_id=?", (args.id,))
+        record(db, args.id, args.action, args.message)
+        if args.action == "create" and args.box is not None:
+            change_box(db, args.id, None, args.box)
+        return args.id
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", default=str(STORE), help="alternate database for isolated checks")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list")
+    commands.add_parser("show").add_argument("id")
+    rename = commands.add_parser("rename", help="change a task title while keeping its ID")
+    rename.add_argument("id")
+    rename.add_argument("new_title")
+    box = commands.add_parser("box", help="set a product-area box; empty string clears to Inbox")
+    box.add_argument("id")
+    box.add_argument("box_name")
+    wait = commands.add_parser("wait", help="wait on dates, PR activity, flags or Slack threads")
+    wait.add_argument("id")
+    wait.add_argument("message")
+    for kind in ("until", "pr", "flag", "slack"):
+        wait.add_argument("--" + kind, action="append", default=[])
+    repeat = wait.add_mutually_exclusive_group()
+    repeat.add_argument("--every", choices=("daily", "weekly"))
+    repeat.add_argument("--no-repeat", action="store_true", help="remove a recurring schedule")
+    wait.add_argument("--at", help="local recurrence time HH:MM; default 09:00")
+    check = commands.add_parser("check", help="evaluate wake conditions; report fired tasks and daily sweep queue")
+    check.add_argument("--json", action="store_true", help="JSON output (also the default)")
+    check.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
+    config = commands.add_parser("pr-config", help="show/set the single fallback coordinator")
+    config.add_argument("--coordinator", help="one hc terminal address, default t19")
+    watch = commands.add_parser("pr-watch", help="mute/unmute PR notifications for a task")
+    watch.add_argument("id")
+    watch.add_argument("mode", choices=("off", "on"))
+    listen = commands.add_parser("listen", help="poll linked PRs and wait conditions continuously")
+    listen.add_argument("--interval", type=int, default=300)
+    listen.add_argument("--once", action="store_true")
+    listen.add_argument("--dry-run", action="store_true")
+    workers = commands.add_parser("worker", help="attach, update or stop a worker by hc name (legacy addresses accepted)")
+    operations = workers.add_subparsers(dest="operation", required=True)
+    for operation in ("attach", "update", "stop"):
+        command = operations.add_parser(operation)
+        command.add_argument("id")
+        command.add_argument("address", help="hc name, e.g. task-id-impl; legacy terminal addresses also accepted")
+        command.set_defaults(name=None, terminal_address=None)
+        if operation != "stop":
+            command.add_argument("--address", dest="terminal_address", help="current terminal address metadata; empty string clears")
+            for field in WORKER_FIELDS[:-1]:
+                command.add_argument("--" + field.replace("_", "-"), help="omit to preserve; empty string clears")
+        if operation == "update":
+            command.add_argument("--status", choices=("active", "stopped"))
+    links = commands.add_parser("link", help="add or remove typed artifact links")
+    operations = links.add_subparsers(dest="operation", required=True)
+    for operation in ("add", "remove"):
+        command = operations.add_parser(operation)
+        command.add_argument("id")
+        command.add_argument("type", choices=("pr", "doc", "issue", "other"))
+        command.add_argument("url")
+        if operation == "add":
+            command.add_argument("--label", help="omit to preserve; empty string clears")
+    for action in STATES:
+        command = commands.add_parser(action)
+        command.add_argument("id")
+        command.add_argument("message", nargs="?" if action == "close" else None,
+                             default="Closed after review")
+        if action == "create":
+            command.add_argument("--box", help="product area; omitted or empty means Inbox")
+    args = parser.parse_args()
+    if hasattr(args, "message") and not args.message.strip():
+        parser.error("A nonempty message is required")
+    if args.action == "listen" and (args.interval < 1 or args.dry_run and not args.once):
+        parser.error("Use a positive interval; --dry-run requires --once")
+    try:
+        result = run(args)
+        path = Path(args.db).expanduser().resolve()
+        if args.action == "blocker" and not REPLAYING:
+            notify_needs_you(path)
+        if args.action == "listen":
+            pr_listener.listen_prs(path, args, sys.modules[__name__])
+            return
+        if args.action == "check":
+            result = check_waits(path, args.lock_fd)
+        elif args.action == "list":
+            opportunistic_check(path)
+        if args.action in ("show", "list"):
+            # Runtime calls must not hold a SQLite reader lock while hc waits.
+            terminals = hc_terminals()
+            result = [liveness(task, terminals) for task in result] if args.action == "list" else liveness(result, terminals)
+        print(json.dumps(result, ensure_ascii=False))
+    except (OSError, sqlite3.Error, ValueError, KeyError) as error:
+        parser.exit(1, f"task report: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

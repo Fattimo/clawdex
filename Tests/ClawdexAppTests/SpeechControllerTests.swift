@@ -25,7 +25,7 @@ final class SpeechControllerTests: XCTestCase {
         XCTAssertTrue(opened)
     }
 
-    func testFourSessionsKeepEqualWidthsAndBalancedColumnsAfterResize() throws {
+    func testFourSessionsKeepEqualWidthsInOneColumnAfterResize() throws {
         let pet = PetWindow()
         let speech = SpeechController(pet: pet, config: ClawdexConfig(messageVisibility: .none))
         for (source, agent) in [("app", "codex"), ("clawdex", "claude"), ("api", "codex"), ("web", "claude")] {
@@ -37,17 +37,17 @@ final class SpeechControllerTests: XCTestCase {
             pet.setScale(scale)
             let switches = pet.childWindows?.compactMap { $0 as? PillWindow } ?? []
             XCTAssertEqual(switches.count, 4)
-            XCTAssertEqual(switches.filter { $0.frame.midX < pet.frame.midX }.count, 2)
-            XCTAssertEqual(switches.filter { $0.frame.midX > pet.frame.midX }.count, 2)
+            XCTAssertEqual(Set(switches.map { $0.frame.minX }).count, 1)
+            XCTAssertEqual(Set(switches.map { $0.frame.minY }).count, 4)
             for window in switches {
                 XCTAssertEqual(window.frame.width, CompanionLayout.dogWidth(pet.frame))
-                if ["app", "api"].contains(window.contentView?.toolTip ?? "") { XCTAssertGreaterThan(window.frame.midX, pet.frame.midX) }
-                else { XCTAssertLessThan(window.frame.midX, pet.frame.midX) }
+                XCTAssertEqual(window.frame.minX, CompanionLayout.sessionFrame(index: 0, pet: pet.frame,
+                    onLeft: pet.companionOnLeft).minX)
             }
         }
     }
     func testCodexCLIUsesItsLaunchingApp() {
-        for app in ["net.kovidgoyal.kitty", "com.apple.Terminal", "iTerm.app", "com.microsoft.VSCode"] {
+        for app in ["dev.herdr.app", "com.apple.Terminal", "iTerm.app", "com.microsoft.VSCode"] {
             XCTAssertFalse(SpeechController.usesCodexDesktop(agent: "codex", app: app))
         }
         XCTAssertTrue(SpeechController.usesCodexDesktop(agent: "codex", app: "com.openai.codex"))

@@ -1,6 +1,6 @@
 import AppKit
 
-/// Shared geometry for the dog's two session columns and GitHub floor.
+/// Shared geometry for one session stack beside the sprite and a centered GitHub floor.
 enum CompanionLayout {
     static let artInset: CGFloat = 8
     static let columnGap: CGFloat = 8
@@ -16,19 +16,27 @@ enum CompanionLayout {
                       y: pet.minY - floorGap - floorHeight,
                       width: width * 3 + columnGap * 2, height: floorHeight)
     }
-    static func sessionFrame(index: Int, pet: NSRect, onLeft: Bool? = nil) -> NSRect {
+    /// Default to the right; include outward badges when deciding whether to flip.
+    static func sessionsOnLeft(_ pet: NSRect, screen: NSRect, extraWidth: CGFloat = 0) -> Bool {
+        sessionFrame(index: 0, pet: pet).maxX + extraWidth >= screen.maxX - 4
+    }
+
+    /// Oldest session starts at the feet; each subsequent session stacks upward.
+    /// Provider identity affects accent color only, never geometry.
+    static func sessionFrame(index: Int, pet: NSRect, onLeft: Bool = false) -> NSRect {
         let width = dogWidth(pet)
-        let left = onLeft ?? index.isMultiple(of: 2)
-        let row = onLeft == nil ? index / 2 : index
-        let x = left ? pet.minX + artInset - columnGap - width
-                                      : pet.maxX - artInset + columnGap
-        return NSRect(x: x, y: pet.minY + 10 + CGFloat(row) * (PillWindow.height + rowGap),
+        let x = onLeft ? pet.minX + artInset - columnGap - width
+                       : pet.maxX - artInset + columnGap
+        return NSRect(x: x, y: pet.minY + 10 + CGFloat(index) * (PillWindow.height + rowGap),
                       width: width, height: PillWindow.height)
     }
-    static func constrainedPet(_ pet: NSRect, screen: NSRect, sides: CGFloat, bottom: CGFloat, top: CGFloat = 0) -> NSRect {
+
+    /// Reserve each side independently, plus space above and below the pet.
+    static func constrainedPet(_ pet: NSRect, screen: NSRect, left: CGFloat, right: CGFloat,
+                               bottom: CGFloat, top: CGFloat = 0) -> NSRect {
         var result = pet
-        let minX = screen.minX + 4 + sides
-        let maxX = screen.maxX - 4 - sides - pet.width
+        let minX = screen.minX + 4 + left
+        let maxX = screen.maxX - 4 - right - pet.width
         result.origin.x = maxX >= minX ? min(max(pet.minX, minX), maxX) : screen.midX - pet.width / 2
         result.origin.y = min(max(pet.minY, screen.minY + bottom + 4), screen.maxY - pet.height - top - 4)
         return result

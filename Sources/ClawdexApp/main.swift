@@ -24,7 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var githubGeneration = UUID()
     private var config = ClawdexConfig()
     private let settingsPopover = SettingsPopover()
-    private var mouseTrail: MouseTrailController!
     private let hookTrail = HookTrail()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -42,8 +41,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         window = PetWindow(scale: config.petScale)
-        mouseTrail = MouseTrailController()
-        mouseTrail.setEnabled(config.showMouseTrail)
 
         // Load the user's saved pet (from a prior `select`) if it still
         // resolves, else the alphabetically-first discovered pet. ClawdexCLI
@@ -71,8 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.githubSuspended = false
             self.reloadGitHub()
-            self.speech.startKittyObservation()
-            self.mouseTrail.setEnabled(self.config.showMouseTrail)
+            self.speech.startSessionObservation()
         }
         window.onSettings = { [weak self] view, rect in
             guard let self else { return }
@@ -88,7 +84,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.config = config
             self.saveConfig()
             self.speech.updateConfig(config)
-            self.mouseTrail.setEnabled(config.showMouseTrail)
             self.githubBoard.update(config: self.githubConfig, snapshot: self.githubSnapshot, visible: config.showGitHubSwitchboard)
         }
 
@@ -105,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         window.wake()
-        speech.startKittyObservation()
+        speech.startSessionObservation()
         // Hello on first launch — routed through the state machine so it
         // properly returns to idle after the wave cycle. Direct setRow calls
         // would bypass the machine and leave us stuck.
@@ -115,8 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         server?.stop()
         github?.stop()
-        speech?.stopKittyObservation()
-        mouseTrail?.stop()
+        speech?.stopSessionObservation()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
     }
@@ -159,9 +153,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           transcriptPath: s.transcript, source: s.source,
                           root: s.root, agent: s.agent, app: s.app,
                           subagent: s.subagent,
-                          kitty: SpeechController.KittyTarget(
-                              window: s.kitty_window ?? "", pid: s.kitty_pid ?? "",
-                              sock: s.kitty_sock ?? ""),
                           sessionID: s.session_id ?? "", sessionSource: s.session_source ?? "", turnID: s.turn_id ?? "",
                           herdr: SpeechController.HerdrTarget(terminal: s.herdr_terminal ?? "",
                               scope: s.herdr_scope ?? "", socket: s.herdr_socket ?? "", agent: s.agent ?? "claude"))
@@ -179,9 +170,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let root: String?
         let agent: String?
         let app: String?   // launching app's bundle id (from the hook)
-        let kitty_window: String?   // KITTY_WINDOW_ID, when launched in kitty
-        let kitty_pid: String?
-        let kitty_sock: String?     // KITTY_LISTEN_ON, if kitty set it
         let subagent: String?       // Claude Code agent_id, inside a subagent
         let session_id: String?
         let session_source: String?
@@ -219,13 +207,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func suspendForSleep() {
-        mouseTrail.stop()
         githubSuspended = true; githubGeneration = UUID()
         github?.stop(); github = nil
         githubSnapshot.receiverReady = false; githubSnapshot.tunnelURL = nil
         githubSnapshot.tunnelError = "Paused while this Mac sleeps"
         githubBoard.update(config: githubConfig, snapshot: githubSnapshot, visible: config.showGitHubSwitchboard)
-        speech.stopKittyObservation()
+        speech.stopSessionObservation()
     }
 }
 

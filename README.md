@@ -34,41 +34,30 @@ To enable it after updating this checkout:
 
 1. Run `./install.sh` to build and install the updated integration.
 2. Launch Codex CLI and open `/hooks` to review and trust the clawdex hooks. Changed definitions need another review. See the [official hook documentation](https://learn.chatgpt.com/docs/hooks).
-3. Run `clawdex wake`. In kitty, interactive clients register automatically before their first prompt; other terminals register through hooks.
+3. Run `clawdex wake`. Sessions register through lifecycle hooks.
 
-Codex sessions get their own switchboard pill, bubble, and accent color, keeping Claude and Codex in the same repo distinct. Labels use the bare project name. With both agents running, Claude appears on the left and Codex on the right. When several sessions belong to just one agent, the switchboard fills both columns in pinned workspace order. Shell commands animate as work, `apply_patch` narrates editing, and `update_plan` shows reviewing. Interrupting a turn returns the pet to idle and lights the pill; closing the CLI removes its pill. Clicking a CLI pill returns to its launching terminal or editor; kitty can focus the exact tab when remote control is configured. Other terminals are brought to the front. Desktop Codex sessions retain their thread deep links.
+Codex sessions get their own switchboard pill, bubble, and accent color, keeping
+Claude and Codex in the same repository distinct. Labels use the bare project
+name. Claude uses warm accents and Codex uses cool accents. Shell commands
+animate as work, `apply_patch` narrates editing, and `update_plan` shows reviewing.
+Interrupting a turn returns the pet to idle and lights the pill. Clicking a
+Herdr pill activates Herdr; other CLI pills return to their launching terminal or
+editor. Desktop Codex sessions retain their thread deep links.
 
-Claude Code switches stay on the dog's left in warm colors; Codex switches stay
-on the right in cool colors. Bubbles and kitty tabs share each session's accent.
 Idle Codex startup and a current-turn Stop light the switch; prompt/tool activity
 and structured turn starts dim it. Structured completion records also confirm
 readiness; quoted interruption markers in tool output never count as completion.
-Session and turn IDs prevent stale terminal events from
-changing a newer turn. Internal worktrees stay attached to their original
-client's switchboard entry and kitty tab.
-Internal Codex agents identified by their rollout metadata cannot change the
-foreground session's readiness or animation. Hooks without a transcript from a
-different session also cannot take over a busy switch.
+Session and turn IDs prevent stale events from changing a newer turn. Internal
+Codex agents identified by rollout metadata cannot change the foreground
+session's readiness or animation. Hooks without a transcript from a different
+session also cannot take over a busy switch.
 
 Clearing a session (`SessionStart` with source `clear`) keeps a neutral
-switchboard entry and kitty tab with an accent dot. Prompt/tool activity returns
-it to working; completion lights it again. Late completion hooks cannot light a
-freshly cleared session.
-Ending a thread alone does not imply clear; exiting the CLI removes its entry
-through presence detection. An explicit resume can reactivate the same thread
-after a clear and reloads its saved ready/busy state.
-Some Codex clears emit no hook until the next prompt. Kitty presence checks
-also recognize the exact empty Codex welcome screen, including its project
-directory, and neutralize both indicators within the next poll. Newer hook
-activity invalidates an older screen sample; retired thread events stay ignored.
-For a CLI resumed with an explicit thread ID, readiness follows that thread.
-Background forks sharing its repository cannot dim its completed turn; a fork
-explicitly resumed in its own client still works normally.
-
-The pet's settings include **Mouse trail in kitty** (off by default). It draws
-a short, tapered gradient trail in a transparent, click-through floating layer
-over the foreground kitty window. It follows mouse positions without capturing
-clicks or keystrokes, and disappears outside kitty or when the pointer stops.
+switchboard entry with an accent dot. Prompt/tool activity returns it to working;
+completion lights it again. Late completion hooks cannot light a freshly cleared
+session. An explicit resume reloads saved ready/busy state from its transcript.
+Background forks cannot override a thread explicitly bound by clear or resume.
+`SessionEnd` removes the session's pill.
 
 In Herdr, only sessions in parentless terminals drive Clawdex. Worker terminals
 and Agent-tool subagent events are ignored. The hook classifies a terminal with
@@ -87,9 +76,7 @@ terminal, parentage, foreground agent and launch scope in the background.
 Ended sessions, workers and reused terminal identities are removed even when
 their pills are lit; an unavailable core is retried. `Stop` keeps a live agent
 ready for the next prompt, while `SessionEnd` removes its pill.
-Kitty clients whose process has exited are removed even if their remote-control
-socket has disappeared. Empty pinned Kitty rows hide once no Kitty clients
-remain. Live interactive sessions outside Herdr continue to work.
+Live interactive sessions outside Herdr continue to work through hooks.
 
 Debug trail logging is off by default. Launch an agent with `CLAWDEX_TRAIL=1`
 to opt in, then use `tail -f ~/.clawdex/hook-trail.log`. The daemon writes only
@@ -98,28 +85,6 @@ total). Oversized records are skipped. `CLAWDEX_NO_TRAIL=1` overrides the opt-in
 Logging adds no processes or file-size queries to individual hooks. If events
 are missing, check `/hooks` for disabled or untrusted hooks and ensure hooks are
 enabled in your Codex configuration.
-
-For kitty, enable `allow_remote_control socket-only` and `listen_on unix:${TMPDIR}/kitty` in `kitty.conf`, then restart kitty if these settings are new. Clawdex mirrors readiness onto the session's tab with a `●`/`○` marker and accent color. A local presence check every three seconds registers idle/new/resumed clients without a prompt and removes exited clients. It preserves hook readiness and manually dismissed entries. Codex can share a server across CLI clients, so its hook's inherited window ID may belong to another tab. Clawdex uses kitty's foreground client process, project root, and observed process identity to focus and color the actual tab. If multiple clients in the same project cannot be distinguished, it leaves their tabs unchanged. Failed updates retry on the next presence check or hook.
-
-The author's kitty setup (vertical tab bar that reads these markers, shaders) is versioned in `kitty/`. Run `kitty/sync.sh` to diff it against `~/.config/kitty`, `kitty/sync.sh push` to install it, or `kitty/sync.sh pull` to bring live edits back. Restart kitty after changing `tab_bar.py`.
-
-The included Kitty startup session opens Claude on the left and Codex on the
-right in each app tab. The focused pane takes about 80% of the width. The two
-sidebar dots follow the same order. To keep those rows visible in the Clawdex
-switchboard, set `"pinnedWorkspaces": ["app", "appcopy", "app3", "appcodex"]`
-in `~/.clawdex/config.json`.
-
-The sidebar shows weekly quota used above Stay awake. Orange tracks Claude Code
-and blue tracks Codex. A dash means the CLI has yet to report a current weekly
-window. Kitty reads Claude’s subscription usage from its built-in `/usage` screen every
-ten minutes, including in checkouts with their own HUD. The Clawdex status-line
-hook also supplies usage when available.
-Kitty reads Codex limits from the signed-in CLI every three minutes. Both checks pause while all Kitty windows are hidden
-and refresh when a window becomes visible again. Click the minus beside either
-bar to hide that agent across paired tabs in the window. Click its plus to
-restore the splits. Hidden sessions keep running. The × beside each toggle closes that agent’s
-terminals in paired tabs after confirmation, including hidden panes. When a configured workspace is missing that agent, the
-rightmost button becomes + and restores the missing panes using their startup commands.
 
 ## Install
 
@@ -174,7 +139,7 @@ clawdexd (NSPanel daemon)
 Animated sprite, Codex 8×9 atlas spec
 ```
 
-- **`clawdexd`** — Swift NSPanel daemon. Floating, click-through, all-spaces, transparent. ~500 LOC.
+- **`clawdexd`** — Swift NSPanel daemon. Floating, click-through, all-spaces, transparent.
 - **`clawdex`** — CLI for `wake`/`tuck`/`select`/`list`.
 - **`hooks/clawdex-hook`** — POSIX shell, optional `jq`. Translates Claude Code and Codex hook payloads to one-line JSON events.
 - **`hooks/clawdex-statusline`** — heartbeat tick so the daemon falls back to idle if Claude Code crashes mid-tool-call.
@@ -201,9 +166,12 @@ stack position and a numeric review conversation count plus comment icon on
 the right.
 Unavailable review counts show a dash rather than zero. Each recent open PR
 gets its own ticker entry, retaining its position within the full tracked stack.
-It sits 4 points below the dog and spans the dog
-and both session columns. Claude Code switches stack on the left and Codex on the right,
-each as wide as the dog; the latest chat update appears centered above it.
+It sits 4 points below the dog in a centered card. Session switches stack upward
+from the dog's feet in one column beside the visible sprite edge. The column
+sits on the right by default and flips left near the screen's right edge,
+following the dog as it is dragged or resized. Claude and Codex share the same
+column and are distinguished by accent color. The latest chat update appears
+centered above the dog.
 The ticker shows up to four open PRs updated between now and three business
 days ago (Monday–Friday, at the same local time of day). An absent update date
 falls back to the creation date; unknown dates are excluded. It rotates every

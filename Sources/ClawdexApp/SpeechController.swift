@@ -14,15 +14,6 @@ import Foundation
 ///      mid-tool-call.
 final class SpeechController {
     var onPillLayout: (() -> Void)?
-    /// The kitty window a session runs in (from the hook's KITTY_* env), so a
-    /// click can focus that exact tab over kitty's remote-control socket.
-    struct KittyTarget: Equatable {
-        var window = ""   // KITTY_WINDOW_ID
-        var pid = ""      // KITTY_PID — derives the socket when `sock` is unset
-        var sock = ""     // KITTY_LISTEN_ON, e.g. unix:/var/folders/…/T/kitty-123
-        var isEmpty: Bool { window.isEmpty }
-    }
-
     struct HerdrTarget: Hashable {
         var terminal = ""
         var scope = ""
@@ -45,7 +36,7 @@ final class SpeechController {
         var root: String = ""
         var threadID: String = ""   // Codex conversation id, for the deep link
         var app: String = ""        // launching app's bundle id, for click-to-open
-        var kitty = KittyTarget()   // kitty window to focus, when launched in kitty
+        var herdr = HerdrTarget()
     }
 
     /// Ordered oldest → newest. Newest stacks highest.
@@ -63,26 +54,13 @@ final class SpeechController {
         var size: NSSize = .zero
         var lit = false
         var neutral = false
-        var retiredSessionIDs: [String] = []
         var label = ""
         var root = ""
         var threadID = ""   // Codex conversation id, for the deep link
         var app = ""        // launching app's bundle id, for click-to-open
-        var kitty = KittyTarget()   // kitty window to focus, when launched in kitty
-        var paintedLit: Bool?       // last readiness painted onto the kitty tab
-        var paintedNeutral: Bool?
-        var paintedHalfDot: PillHalfDot?
-        var paintedKitty: KittyTarget? // actual client tab, not the hook server's
-        var paintingKitty = false
         var agent = ""
         var sessionID = ""
-        var sessionEpoch = 0
-        var observedSessionID = ""
-        var observedSessionEpoch = 0
         var activeTurnID = ""
-        var workspaceTab = ""
-        var observedClientID: String?
-        var observedProcessID: Int?
         var herdr = HerdrTarget()
         var observedThreadID = ""
         /// Last hook event or transcript growth — the session's activity clock.
@@ -122,10 +100,8 @@ final class SpeechController {
         var codexTurnID = ""
         var codexHasLifecycle = false
     }
-    private var vacantSlots: [Int: PillWindow] = [:]
-    private var pillOrder: [String] = []        // oldest → newest, alternating sides
+    private var pillOrder: [String] = []        // oldest → newest, stacked upward
     private var pills: [String: Pill] = [:]
-    private var knownCodexTranscripts: [String: String] = [:]
     private var presenceSweepInFlight = false
     private let pillIdleTimeout: TimeInterval = 600   // 10 min quiet → prune
     /// A dim Claude pill with nothing in flight and no activity for this long
@@ -151,10 +127,8 @@ final class SpeechController {
     }
     private var colorIndices: [String: Int] = [:]
     private var colorBySource: [String: NSColor] = [:]
-    private var kittyDiscoveryTimer: Timer?
-    private var kittyDiscoveryInFlight = false
-    private var kittyDiscoveryGeneration = UUID()
-    private var dismissedKittyClients = Set<String>()
+    private var presenceTimer: Timer?
+    private let activateApplication: (String) -> Void
 
     /// Separator joining a session key's "repo" and "agent" halves. A control
     /// char so it can't collide with a real repo name.
@@ -178,56 +152,31 @@ final class SpeechController {
         return c
     }
 
-    deinit { kittyDiscoveryTimer?.invalidate() }
+    deinit { presenceTimer?.invalidate() }
 
     private static func sourceKey(repo: String, root: String, agent: String) -> String {
         let identity = root.hasPrefix("/") ? URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath().path : repo
         return identity + keySep + agent
     }
 
-    private func sessionSource(repo: String, root: String, agent: String, sessionID: String = "", transcript: String = "", kitty: KittyTarget = KittyTarget(), herdr: HerdrTarget = HerdrTarget()) -> String {
+    private func sessionSource(repo: String, root: String, agent: String, sessionID: String = "", transcript: String = "", herdr: HerdrTarget = HerdrTarget()) -> String {
         if !herdr.isEmpty { return herdr.sourceKey(agent: agent) }
         let candidates = pillOrder.filter { pills[$0]?.agent == agent && pills[$0]?.herdr.isEmpty == true }
         if let match = candidates.first(where: { source in
             guard let pill = pills[source] else { return false }
             return (!sessionID.isEmpty && pill.sessionID == sessionID) || (!transcript.isEmpty && pill.transcriptPath == transcript)
         }) { return match }
-        // Claude's hooks follow its cwd into worktrees, while discovery uses its
-        // launch directory. Both refer to the same Kitty pane. Codex's shared
-        // server can report another client's pane, so it keeps its own resolver.
-        if agent == "claude", !kitty.isEmpty {
-            let socket = Self.kittySocket(kitty)
-            let matches = candidates.filter { source in
-                guard let target = pills[source]?.kitty, target.window == kitty.window else { return false }
-                return (!kitty.sock.isEmpty && target.sock == kitty.sock)
-                    || (socket != nil && Self.kittySocket(target) == socket)
-            }
-            if matches.count == 1 { return matches[0] }
-        }
         let canonical = root.hasPrefix("/") ? URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath().path : root
         if let match = candidates.first(where: { pills[$0]?.root == canonical }) { return match }
-        if let common = KittySessionResolver.repositoryIdentity(root) {
+        if let common = SessionIdentity.repositoryIdentity(root) {
             let matches = candidates.filter { source in
                 guard let pill = pills[source] else { return false }
                 return (pill.root as NSString).lastPathComponent == (root as NSString).lastPathComponent
-                    && KittySessionResolver.repositoryIdentity(pill.root) == common
+                    && SessionIdentity.repositoryIdentity(pill.root) == common
             }
             if matches.count == 1 { return matches[0] }
         }
         return Self.sourceKey(repo: repo, root: root, agent: agent)
-    }
-
-    /// A failed Kitty socket must not preserve clients whose PIDs are gone.
-    /// EPERM and other uncertain process-query failures keep the entry.
-    func pruneDeadKittyClients(isGone: (Int) -> Bool = { pid in
-        guard pid > 0, pid <= Int(Int32.max) else { return false }
-        return kill(Int32(pid), 0) == -1 && errno == ESRCH
-    }) {
-        for source in pillOrder {
-            if let pid = pills[source]?.observedProcessID, isGone(pid) {
-                removePillOnMain(source: source)
-            }
-        }
     }
 
     /// Only definitive answers remove a pill. An unavailable core retries on
@@ -241,7 +190,6 @@ final class SpeechController {
     }
 
     private func refreshSessionPresence() {
-        pruneDeadKittyClients()
         guard !presenceSweepInFlight else { return }
         let targets = Set(pills.values.map(\.herdr).filter { !$0.isEmpty })
         guard !targets.isEmpty else { return }
@@ -287,7 +235,7 @@ final class SpeechController {
     }
 
     static func herdrPresence(in object: [String: Any], target: HerdrTarget,
-                             environment: (Int) -> [String: String]? = KittySessionResolver.environment(pid:)) -> Bool? {
+                             environment: (Int) -> [String: String]? = SessionIdentity.environment(pid:)) -> Bool? {
         if let error = object["error"] as? [String: Any] {
             return error["kind"] as? String == "not_found" ? false : nil
         }
@@ -303,143 +251,24 @@ final class SpeechController {
         return childEnvironment["HC_TERMINAL_ID"] == target.terminal && childEnvironment["HC_SCOPE"] == target.scope
     }
 
-    func startKittyObservation() {
-        guard kittyDiscoveryTimer == nil else { return }
-        kittyDiscoveryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+    func startSessionObservation() {
+        guard presenceTimer == nil else { return }
+        presenceTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             self?.refreshSessionPresence()
-            self?.discoverKittySessions()
         }
         refreshSessionPresence()
-        discoverKittySessions()
-    }
-    func stopKittyObservation() {
-        kittyDiscoveryTimer?.invalidate(); kittyDiscoveryTimer = nil
-        kittyDiscoveryGeneration = UUID(); kittyDiscoveryInFlight = false
-    }
-    private func discoverKittySessions() {
-        guard config.showSwitchboard, !kittyDiscoveryInFlight, Self.kittenURL != nil else { return }
-        kittyDiscoveryInFlight = true
-        let generation = kittyDiscoveryGeneration
-        let observedClients = Set(pills.values.compactMap(\.observedClientID))
-        let knownTranscripts = knownCodexTranscripts
-        let known = Set(pills.values.compactMap { Self.kittySocket($0.kitty) })
-        Self.kittyQueue.async { [weak self] in
-            let directory = URL(fileURLWithPath: NSTemporaryDirectory())
-            let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-            let discovered = files.compactMap { file -> String? in
-                let name = file.lastPathComponent
-                guard name.hasPrefix("kitty-"), !name.dropFirst(6).isEmpty,
-                      name.dropFirst(6).allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
-                return Self.kittySocket(KittyTarget(window: "0", sock: "unix:" + file.path))
-            }
-            let sockets = Array((known.sorted() + discovered.sorted()).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(4))
-            let snapshots = sockets.compactMap { socket -> (String, [KittySessionResolver.Client])? in
-                guard let data = Self.execKitten(socket, ["ls"]), var clients = KittySessionResolver.clients(in: data) else { return nil }
-                for index in clients.indices.prefix(32) where clients[index].agent == "claude"
-                    && !observedClients.contains(socket + "#" + clients[index].identity) {
-                    if let screen = Self.execKitten(socket, ["get-text", "--match", "id:" + clients[index].window]) {
-                        clients[index].claudeWorking = KittySessionResolver.hasClaudeInterruptFooter(screen)
-                    }
-                }
-                for index in clients.indices.prefix(32) where clients[index].agent == "codex" {
-                    let thread = clients[index].resumeThreadID
-                    if !thread.isEmpty {
-                        clients[index].resumeTranscriptPath = knownTranscripts[thread]
-                            ?? KittySessionResolver.transcriptPath(for: thread) ?? ""
-                    }
-                    let observedAt = Date()
-                    if let screen = Self.execKitten(socket, ["get-text", "--match", "id:" + clients[index].window, "--extent", "screen"]),
-                       KittySessionResolver.isEmptyCodexPrompt(screen, root: clients[index].root) {
-                        clients[index].emptyPromptObservedAt = observedAt
-                    }
-                }
-                return (socket, clients)
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.kittyDiscoveryGeneration == generation else { return }
-                self.kittyDiscoveryInFlight = false
-                for (socket, clients) in snapshots {
-                    for client in clients where !client.resumeTranscriptPath.isEmpty {
-                        self.rememberCodexTranscript(client.resumeTranscriptPath, threadID: client.resumeThreadID)
-                    }
-                    self.reconcileKittySessions(clients, socket: socket)
-                }
-            }
-        }
     }
 
-    /// Only successful local snapshots may remove a client. Hook activity owns
-    /// readiness after registration; presence checks never reset a busy turn.
-    func reconcileKittySessions(_ clients: [KittySessionResolver.Client], socket: String) {
-        guard config.showSwitchboard else { return }
-        let prefix = socket + "#"
-        let present = Set(clients.map { prefix + $0.identity })
-        let grouped = Dictionary(grouping: clients) { sessionSource(repo: "", root: $0.root, agent: $0.agent, kitty: KittyTarget(window: $0.window, sock: socket)) }
-        dismissedKittyClients = dismissedKittyClients.filter { !$0.hasPrefix(prefix) || present.contains($0) }
-        for source in pillOrder {
-            guard let pill = pills[source], pill.herdr.isEmpty else { continue }
-            if let id = pill.observedClientID, id.hasPrefix(prefix), !present.contains(id), grouped[source]?.count != 1 {
-                removePillOnMain(source: source)
-            } else if pill.observedClientID == nil, grouped[source] == nil,
-                      (Self.kittySocket(pill.kitty) == socket || pill.kitty.sock == socket),
-                      Date().timeIntervalSince(pill.lastSeen) > 3 {
-                // A late hook from a closed client must not leave a ghost pill.
-                removePillOnMain(source: source)
-            }
-        }
-        for source in grouped.keys.sorted() {
-            guard let group = grouped[source], group.count == 1, let client = group.first else { continue }
-            let id = prefix + client.identity
-            guard !dismissedKittyClients.contains(id) else { continue }
-            if let pill = pills[source], pill.observedClientID != nil, pill.observedClientID != id {
-                let freshHook = pill.sessionEpoch != pill.observedSessionEpoch
-                    || (!pill.sessionID.isEmpty && pill.sessionID != pill.observedSessionID)
-                if !freshHook { removePillOnMain(source: source) }
-            }
-            let pid = URL(fileURLWithPath: String(socket.dropFirst(5))).lastPathComponent
-                .replacingOccurrences(of: "kitty-", with: "")
-            let target = KittyTarget(window: client.window, pid: pid.allSatisfy(\.isNumber) ? pid : "", sock: socket)
-            let newlyRegistered = pills[source] == nil
-            if newlyRegistered {
-                updatePill(source: source, label: Self.displayLabel(repo: (client.root as NSString).lastPathComponent, agent: client.agent),
-                    agent: client.agent, root: client.root, threadID: "", transcriptPath: "", app: Self.kittyBundleID,
-                    kitty: target, lit: !client.claudeWorking, compacting: false)
-            }
-            guard let pill = pills[source] else { continue }
-            let bindThread = !client.resumeThreadID.isEmpty && (pill.observedThreadID.isEmpty
-                || (pill.observedClientID != nil && pill.observedClientID != id))
-            if bindThread {
-                pill.observedThreadID = client.resumeThreadID
-                if !client.resumeTranscriptPath.isEmpty,
-                   pill.threadID.isEmpty || Self.isCodexBackgroundFork(path: pill.transcriptPath, foregroundThreadID: client.resumeThreadID) {
-                    let initial = Self.transcriptSnapshot(path: client.resumeTranscriptPath)
-                    pill.transcriptPath = client.resumeTranscriptPath; pill.transcriptOffset = initial.offset
-                    pill.transcript = initial.state; pill.threadID = client.resumeThreadID
-                    pill.sessionID = client.resumeThreadID; pill.activeTurnID = initial.state.codexTurnID
-                    pill.lit = initial.state.codexReady ?? false; pill.neutral = false; pill.paintedLit = nil
-                    pill.size = pill.window.setContent(label: pill.label, lit: pill.lit, accent: color(for: source))
-                }
-            }
-            let workspaceTab = Self.stripMarker(client.tabTitle)
-            let workspaceChanged = pill.workspaceTab != workspaceTab
-            pill.workspaceTab = workspaceTab
-            let changed = pill.kitty != target || pill.observedClientID != id || pill.root != client.root
-            pill.observedClientID = id; pill.observedProcessID = client.processID
-            pill.observedSessionID = pill.sessionID; pill.observedSessionEpoch = pill.sessionEpoch
-            pill.kitty = target; pill.app = Self.kittyBundleID; pill.root = client.root
-            if let observedAt = client.emptyPromptObservedAt,
-               newlyRegistered || pill.lastSeen <= observedAt {
-                neutralizeCodexClient(source: source)
-            }
-            if workspaceChanged || changed { relayoutPills() }
-            if changed { pill.paintedLit = nil }
-            if changed || pill.paintedLit != pill.lit { paintKittyTab(pill, source: source) }
-        }
+    func stopSessionObservation() {
+        presenceTimer?.invalidate()
+        presenceTimer = nil
     }
 
-    init(pet: PetWindow, config: ClawdexConfig = ClawdexConfig()) {
+    init(pet: PetWindow, config: ClawdexConfig = ClawdexConfig(),
+         activateApplication: @escaping (String) -> Void = SpeechController.activateApplication(bundleID:)) {
         self.pet = pet
         self.config = config
+        self.activateApplication = activateApplication
         // Keep the switchboard glued to the pet (and on the correct side) as it
         // is dragged around the screen.
         pet.onMoved = { [weak self] in self?.relayoutPills(); self?.relayout() }
@@ -474,12 +303,12 @@ final class SpeechController {
     /// all optional.
     func handle(event: String, narration: String?, transcriptPath: String?,
                 source: String?, root: String?, agent: String?, app: String? = nil,
-                subagent: String? = nil, kitty: KittyTarget = KittyTarget(),
+                subagent: String? = nil,
                 sessionID: String = "", sessionSource: String = "", turnID: String = "", herdr: HerdrTarget = HerdrTarget()) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
                 self?.handle(event: event, narration: narration, transcriptPath: transcriptPath, source: source,
-                    root: root, agent: agent, app: app, subagent: subagent, kitty: kitty,
+                    root: root, agent: agent, app: app, subagent: subagent,
                     sessionID: sessionID, sessionSource: sessionSource, turnID: turnID, herdr: herdr)
             }
             return
@@ -492,9 +321,9 @@ final class SpeechController {
         // Composite identity keyed on repo + agent: the same project running
         // under Claude and Codex at once gets its own pill, bubble, and accent
         // color instead of clobbering one shared entry. `label` is what the user
-        // sees — it marks non-Claude agents (e.g. "pylon ·cdx").
+        // sees — the bare project name for Claude and Codex.
         let src = repo.isEmpty ? "" : self.sessionSource(repo: repo, root: root ?? "", agent: agentTag,
-            sessionID: sessionID, transcript: transcriptPath ?? "", kitty: kitty, herdr: herdr)
+            sessionID: sessionID, transcript: transcriptPath ?? "", herdr: herdr)
         if !herdr.isEmpty {
             for source in pillOrder where source != src {
                 if let previous = pills[source]?.herdr, previous.terminal == herdr.terminal,
@@ -507,9 +336,6 @@ final class SpeechController {
         let resuming = agentTag == "codex" && event == "SessionStart" && sessionSource == "resume"
             && UUID(uuidString: sessionID) != nil
             && (threadID.isEmpty || threadID.lowercased() == sessionID.lowercased())
-        if resuming { pills[src]?.retiredSessionIDs.removeAll { $0 == sessionID } }
-        if agentTag == "codex", !sessionID.isEmpty,
-           pills[src]?.retiredSessionIDs.contains(sessionID) == true { return }
         // Internal clients can emit hooks without a transcript or agent_id.
         // They must not replace the identity/readiness of a busy foreground
         // session just because they share its working directory.
@@ -523,7 +349,6 @@ final class SpeechController {
         if agentTag == "codex" {
             if let bound = pills[src]?.observedThreadID, !bound.isEmpty,
                !resuming, Self.isCodexBackgroundFork(path: transcriptPath ?? "", foregroundThreadID: bound) { return }
-            rememberCodexTranscript(transcriptPath ?? "", threadID: threadID)
             if event == "SessionStart", ["clear", "resume"].contains(sessionSource), !threadID.isEmpty {
                 pills[src]?.observedThreadID = threadID
             }
@@ -558,11 +383,11 @@ final class SpeechController {
             let lit = event == "SessionStart" && sessionSource == "compact" ? nil : Self.litState(for: event, agent: agentTag)
             updatePill(source: src, label: label, agent: agentTag, root: root ?? "",
                        threadID: threadID, transcriptPath: transcriptPath ?? "",
-                       app: launchApp, kitty: kitty, herdr: herdr, lit: lit,
+                       app: launchApp, herdr: herdr, lit: lit,
                        compacting: event == "PreCompact",
                        compactEnded: (event == "SessionStart" && sessionSource == "compact") || event == "PostCompact",
                        turnEnded: event == "Stop" || event == "StopFailure" || event == "Interrupt", sessionID: sessionID,
-                       sessionStarted: event == "SessionStart", event: event, turnID: turnID,
+                       event: event, turnID: turnID,
                        sessionCleared: event == "SessionStart" && sessionSource == "clear", sessionResumed: resuming)
         }
 
@@ -600,7 +425,7 @@ final class SpeechController {
         let isFinal = event == "Stop"
         guard shouldShowMessage(isFinal: isFinal) else { return }
         show(source: src, label: label, root: root ?? "", threadID: threadID,
-             app: launchApp, kitty: kitty, text: text, isFinal: isFinal)
+             app: launchApp, herdr: herdr, text: text, isFinal: isFinal)
     }
 
     private func shouldShowMessage(isFinal: Bool) -> Bool {
@@ -615,7 +440,7 @@ final class SpeechController {
     }
 
     private func show(source: String, label: String, root: String, threadID: String,
-                      app: String, kitty: KittyTarget, text raw: String, isFinal: Bool,
+                      app: String, herdr: HerdrTarget = HerdrTarget(), text raw: String, isFinal: Bool,
                       onOpen: (() -> Void)? = nil) {
         let text = Self.clean(raw)
         guard !text.isEmpty else { return }
@@ -637,7 +462,7 @@ final class SpeechController {
             if !root.isEmpty { bubble.root = root }
             if !threadID.isEmpty { bubble.threadID = threadID }
             if !app.isEmpty { bubble.app = app }
-            if !kitty.isEmpty { bubble.kitty = kitty }
+            if !herdr.isEmpty { bubble.herdr = herdr }
             if let onOpen { bubble.window.onOpen = onOpen }
             self.order.removeAll { $0 == source }
             self.order.append(source)
@@ -676,6 +501,11 @@ final class SpeechController {
     /// cowork). Falls back to Zed when the launching app is unknown. Pill outlives
     /// the bubble, so it's the first lookup; the bubble is the fallback.
     private func openProject(source: String) {
+        let herdr = pills[source]?.herdr ?? bubbles[source]?.herdr ?? HerdrTarget()
+        if !herdr.isEmpty {
+            activateApplication("dev.herdr.app")
+            return
+        }
         let isCodex = Self.agent(ofKey: source) == "codex"
         let launchApp = pills[source]?.app ?? bubbles[source]?.app ?? ""
         let useCodexApp = Self.usesCodexDesktop(agent: isCodex ? "codex" : "claude", app: launchApp)
@@ -715,20 +545,6 @@ final class SpeechController {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true   // bring the app (and that workspace) to the front
 
-        // kitty: focus the session's own tab over the remote-control socket.
-        // Handing kitty a folder would spawn a new window, so never do that —
-        // if the tab can't be reached, just bring kitty to the front.
-        if Self.bundleID(for: launchApp) == Self.kittyBundleID {
-            let kitty = pills[source]?.kitty ?? bubbles[source]?.kitty ?? KittyTarget()
-            Self.focusKitty(kitty, root: root, agent: isCodex ? "codex" : "claude", clientPID: pills[source]?.observedProcessID)
-            ws.openApplication(at: appURL, configuration: cfg) { _, err in
-                if let err = err {
-                    NSLog("clawdex: failed to focus kitty: \(err.localizedDescription)")
-                }
-            }
-            return
-        }
-
         // Terminals should activate their existing windows. Claude Desktop
         // hosts its sessions in-app; handing it a folder drops you
         // in cowork rather than your session, so just bring the app to the front.
@@ -760,7 +576,19 @@ final class SpeechController {
         }
     }
 
-    private static let kittyBundleID = "net.kovidgoyal.kitty"
+    private static func activateApplication(bundleID: String) {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+            app.activate(options: [.activateIgnoringOtherApps])
+            return
+        }
+        let workspace = NSWorkspace.shared
+        guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        workspace.openApplication(at: url, configuration: configuration) { _, error in
+            if let error { NSLog("clawdex: failed to activate %@: %@", bundleID, error.localizedDescription) }
+        }
+    }
 
     // CLI hooks identify their terminal/editor; opening a desktop Codex thread
     // would send the user to a different client than the one doing the work.
@@ -774,253 +602,13 @@ final class SpeechController {
         case "iTerm.app": return "com.googlecode.iterm2"
         case "ghostty": return "com.mitchellh.ghostty"
         case "WezTerm": return "com.github.wez.wezterm"
-        case "kitty": return kittyBundleID
         default: return app
         }
     }
 
     private static func isTerminalApp(_ app: String) -> Bool {
         ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
-         "com.github.wez.wezterm", "io.alacritty", kittyBundleID].contains(bundleID(for: app))
-    }
-
-    /// Resolve the kitty instance's remote-control socket. Prefers the hook's
-    /// KITTY_LISTEN_ON; otherwise assumes `listen_on unix:${TMPDIR}/kitty`, which
-    /// kitty suffixes with its PID. Only per-user temp-dir sockets are accepted,
-    /// so hook input can't point us at an arbitrary socket.
-    private static func kittySocket(_ k: KittyTarget) -> String? {
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.resolvingSymlinksInPath().path
-        var path: String
-        if k.sock.hasPrefix("unix:") {
-            path = String(k.sock.dropFirst("unix:".count))
-        } else if !k.pid.isEmpty, k.pid.allSatisfy(\.isASCII), k.pid.allSatisfy(\.isNumber) {
-            path = tmp + "/kitty-" + k.pid
-        } else {
-            return nil
-        }
-        path = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
-        guard path.hasPrefix(tmp + "/"),
-              let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType,
-              type == .typeSocket else { return nil }
-        return "unix:" + path
-    }
-
-    /// Ask kitty to focus the session's window (and so its tab).
-    private static func focusKitty(_ k: KittyTarget, root: String, agent: String, clientPID: Int? = nil) {
-        kittyQueue.async {
-            guard let target = resolveKitty(k, root: root, agent: agent, clientPID: clientPID),
-                  let sock = kittyTarget(target) else { return }
-            _ = execKitten(sock, ["focus-window", "--match", "id:" + target.window])
-        }
-    }
-
-    /// Called only on kittyQueue. A shared Codex server's inherited environment
-    /// identifies the server's terminal, which need not host this session.
-    private static func resolveKitty(_ k: KittyTarget, root: String, agent: String, clientPID: Int? = nil) -> KittyTarget? {
-        guard let sock = kittyTarget(k) else { return nil }
-        guard agent == "codex" else { return k }
-        guard let data = execKitten(sock, ["ls"]),
-              let window = KittySessionResolver.codexWindow(in: data, root: root, clientPID: clientPID) else {
-            NSLog("clawdex: no unique kitty Codex client for %@; leaving tabs unchanged", root)
-            return nil
-        }
-        return KittyTarget(window: window, pid: k.pid, sock: sock)
-    }
-
-    /// Mirror the pill onto the session's kitty tab: the switchboard accent
-    /// and a ● marker when ready for you, neutral near-black and a ○ while
-    /// it's working. Only
-    /// repaints on a readiness change, so busy sessions don't spawn a kitten
-    /// per hook event.
-    private func paintKittyTab(_ pill: Pill, source: String) {
-        guard !pill.kitty.isEmpty, !pill.paintingKitty,
-              pill.paintedLit != pill.lit || pill.paintedNeutral != pill.neutral
-                || pill.paintedHalfDot != pill.halfDot else { return }
-        pill.paintingKitty = true
-        let reported = pill.kitty
-        let root = pill.root
-        let agent = pill.agent
-        let clientPID = pill.observedProcessID
-        let lit = pill.lit
-        let neutral = pill.neutral
-        let halfDot = pill.halfDot
-        let accent = Self.rgb(color(for: source))
-        let colors: [String]
-        if neutral {
-            colors = ["active_bg=#101318", "inactive_bg=#101318",
-                      "active_fg=" + Self.hex(accent), "inactive_fg=" + Self.hex(accent)]
-        } else if pill.lit {
-            // active_fg=#ffffff also tells kitty's tab_bar.py that a ◐/◑ tab is
-            // ready (subagents still running) rather than working.
-            colors = ["active_bg=" + Self.hex(accent),
-                      "active_fg=#ffffff",
-                      "inactive_bg=" + Self.hex(Self.mix(accent, (0, 0, 0), 0.5)),
-                      "inactive_fg=#d0d0d0"]
-        } else {
-            // Keep the agent's warm/cool identity while a turn is busy, with
-            // much darker backgrounds than its ready-for-you state.
-            colors = ["active_bg=" + Self.hex(Self.mix(accent, (0, 0, 0), 0.80)),
-                      "active_fg=#b0b0b0",
-                      "inactive_bg=" + Self.hex(Self.mix(accent, (0, 0, 0), 0.90)),
-                      "inactive_fg=#6a6a6a"]
-        }
-        Self.kittyQueue.async { [weak self] in
-            let target = Self.resolveKitty(reported, root: root, agent: agent, clientPID: clientPID)
-            var success = false
-            if let target, let sock = Self.kittyTarget(target) {
-                let marker = neutral ? Self.neutralMarker : (halfDot?.marker ?? (lit ? Self.readyMarker : Self.workingMarker))
-                let paneStatus = [agent, marker, lit && !neutral ? "ready" : "dim", Self.hex(accent)].joined(separator: ":")
-                let paneUpdated = Self.execKitten(sock, ["set-user-vars", "--match", "id:" + target.window,
-                                                         "clawdex_status=" + paneStatus]) != nil
-                let colored = Self.execKitten(sock, ["set-tab-color", "--match", "window_id:" + target.window] + colors) != nil
-                let titled = Self.markKittyTabOnQueue(target, marker: marker)
-                success = paneUpdated && colored && titled
-            }
-            let painted = success
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                pill.paintingKitty = false
-                guard self.pills[source] === pill else {
-                    if let target { self.clearKittyIfUnclaimed(target) }
-                    return
-                }
-                // Retain the actual target even after a partial paint so a
-                // later close can restore any colors/title already applied.
-                if let target {
-                    let previous = pill.paintedKitty
-                    pill.paintedKitty = target
-                    if let previous, previous != target { self.clearKittyIfUnclaimed(previous) }
-                }
-                if painted { pill.paintedLit = lit; pill.paintedNeutral = neutral; pill.paintedHalfDot = halfDot }
-                // If another event arrived while these commands ran, catch up
-                // once. A failure alone waits for the next event before retry.
-                if pill.lit != lit || pill.neutral != neutral || pill.halfDot != halfDot || pill.kitty != reported || pill.observedProcessID != clientPID {
-                    pill.paintedLit = nil
-                    self.paintKittyTab(pill, source: source)
-                }
-            }
-        }
-    }
-
-    private static let readyMarker = "●"
-    private static let workingMarker = "○"
-    private static let neutralMarker = "◉"
-
-    /// The tab's own title (e.g. the session file's `new_tab app`), captured the
-    /// first time we mark it so the marker can be swapped or removed without
-    /// clobbering the name. Keyed by "<kitty pid>:<window id>"; kittyQueue only.
-    private static var kittyBaseTitles: [String: String] = [:]
-
-    /// Prefix the session's kitty tab title with `marker`, or restore the plain
-    /// title when `marker` is nil.
-    private static func markKittyTabOnQueue(_ k: KittyTarget, marker: String?) -> Bool {
-        guard let sock = kittyTarget(k) else { return false }
-        let key = k.pid + ":" + k.window
-        if kittyBaseTitles[key] == nil {
-            guard let out = execKitten(sock, ["ls", "--match", "id:" + k.window]),
-                  let title = KittySessionResolver.tabTitle(in: out, windowID: k.window) else { return false }
-            kittyBaseTitles[key] = stripMarker(title)
-        }
-        guard let base = kittyBaseTitles[key] else { return false }
-        let title = marker.map { $0 + " " + base } ?? base
-        guard execKitten(sock, ["set-tab-title", "--match", "window_id:" + k.window, title]) != nil else { return false }
-        if marker == nil { kittyBaseTitles[key] = nil }
-        return true
-    }
-
-    private static func stripMarker(_ title: String) -> String {
-        for m in [readyMarker, workingMarker, neutralMarker, PillHalfDot.left.marker, PillHalfDot.right.marker] where title.hasPrefix(m + " ") {
-            return String(title.dropFirst(m.count + 1))
-        }
-        return title
-    }
-
-    private static func clearKittyTab(_ k: KittyTarget) {
-        kittyQueue.async {
-            guard let sock = kittyTarget(k) else { return }
-            _ = execKitten(sock, ["set-user-vars", "--match", "id:" + k.window, "clawdex_status"])
-            _ = execKitten(sock, ["set-tab-color", "--match", "window_id:" + k.window,
-                                  "active_bg=NONE", "active_fg=NONE",
-                                  "inactive_bg=NONE", "inactive_fg=NONE"])
-            _ = markKittyTabOnQueue(k, marker: nil)
-        }
-    }
-
-    private func clearKittyIfUnclaimed(_ target: KittyTarget) {
-        guard !pills.values.contains(where: { pill in
-            [pill.kitty, pill.paintedKitty].compactMap { $0 }.contains { $0.window == target.window && $0.pid == target.pid }
-        }) else { return }
-        Self.clearKittyTab(target)
-    }
-
-    private static func rgb(_ c: NSColor) -> (Double, Double, Double) {
-        // System colors are dynamic; resolve them as they look in dark mode,
-        // which is what a terminal tab bar sits against.
-        var out: (Double, Double, Double) = (0.5, 0.5, 0.5)
-        NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
-            if let s = c.usingColorSpace(.sRGB) {
-                out = (Double(s.redComponent), Double(s.greenComponent), Double(s.blueComponent))
-            }
-        }
-        return out
-    }
-
-    /// Blend `a` toward `b` by `t` (0 = a, 1 = b).
-    private static func mix(_ a: (Double, Double, Double), _ b: (Double, Double, Double),
-                            _ t: Double) -> (Double, Double, Double) {
-        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
-    }
-
-    private static func hex(_ c: (Double, Double, Double)) -> String {
-        func byte(_ v: Double) -> Int { Int((min(max(v, 0), 1) * 255).rounded()) }
-        return String(format: "#%02x%02x%02x", byte(c.0), byte(c.1), byte(c.2))
-    }
-
-    private static let kittenURL: URL? = NSWorkspace.shared
-        .urlForApplication(withBundleIdentifier: kittyBundleID)?
-        .appendingPathComponent("Contents/MacOS/kitten")
-
-    /// Serializes kitten calls so a session's color/title updates land in order.
-    private static let kittyQueue = DispatchQueue(label: "clawdex.kitty", qos: .userInitiated)
-
-    /// Validated socket for the session's kitty, or nil (logged) if unreachable.
-    private static func kittyTarget(_ k: KittyTarget) -> String? {
-        guard !k.window.isEmpty, k.window.allSatisfy(\.isASCII), k.window.allSatisfy(\.isNumber),
-              let sock = kittySocket(k), kittenURL != nil else {
-            NSLog("clawdex: no kitty socket for window \(k.window); set listen_on in kitty.conf")
-            return nil
-        }
-        return sock
-    }
-
-    /// Run kitten synchronously (argv only, no shell); stdout on success.
-    private static func execKitten(_ sock: String, _ args: [String]) -> Data? {
-        guard let kitten = kittenURL else { return nil }
-        let p = Process()
-        p.executableURL = kitten
-        p.arguments = ["@", "--to", sock] + args
-        let out = Pipe()
-        p.standardInput = FileHandle.nullDevice
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        do {
-            try p.run()
-            // A dead/unresponsive remote-control server must not stall every
-            // other session's tab updates on the serial kitty queue.
-            let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: timeout)
-            defer { timeout.cancel() }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            guard p.terminationStatus == 0 else {
-                NSLog("clawdex: kitten \(args.first ?? "") exited \(p.terminationStatus)")
-                return nil
-            }
-            return data
-        } catch {
-            NSLog("clawdex: failed to run kitten: \(error.localizedDescription)")
-            return nil
-        }
+         "com.github.wez.wezterm", "io.alacritty", "dev.herdr.app"].contains(bundleID(for: app))
     }
 
     private func expire(source: String) {
@@ -1034,7 +622,7 @@ final class SpeechController {
     func announceGitHub(_ message: String, onOpen: @escaping () -> Void) {
         guard shouldShowMessage(isFinal: true) else { return }
         show(source: "GitHub", label: "GitHub", root: "", threadID: "", app: "",
-             kitty: KittyTarget(), text: message, isFinal: true, onOpen: onOpen)
+             text: message, isFinal: true, onOpen: onOpen)
     }
 
     /// The latest message sits centered above the dog.
@@ -1102,8 +690,8 @@ final class SpeechController {
     /// Create-or-update a session's pill and (optionally) flip its lit state.
     private func updatePill(source: String, label: String, agent: String, root: String,
                             threadID: String, transcriptPath: String, app: String,
-                            kitty: KittyTarget, herdr: HerdrTarget = HerdrTarget(), lit: Bool?, compacting: Bool, compactEnded: Bool = false,
-                            turnEnded: Bool = false, sessionID: String = "", sessionStarted: Bool = false,
+                            herdr: HerdrTarget = HerdrTarget(), lit: Bool?, compacting: Bool, compactEnded: Bool = false,
+                            turnEnded: Bool = false, sessionID: String = "",
                             event: String = "", turnID: String = "", sessionCleared: Bool = false, sessionResumed: Bool = false) {
         let update = { [weak self] in
             guard let self = self, let pet = self.pet else { return }
@@ -1115,7 +703,6 @@ final class SpeechController {
                 pill.window.onClick = { [weak self] in self?.tapPill(source: source) }
                 pill.window.onClose = { [weak self] in
                     guard let self else { return }
-                    if let id = self.pills[source]?.observedClientID { self.dismissedKittyClients.insert(id) }
                     self.removePillOnMain(source: source)
                 }
                 pill.badge.onClick = { [weak self] in self?.tapPill(source: source) }
@@ -1130,11 +717,9 @@ final class SpeechController {
             pill.agent = agent
             if !herdr.isEmpty { pill.herdr = herdr }
             if !sessionID.isEmpty { pill.sessionID = sessionID }
-            if sessionStarted { pill.sessionEpoch += 1 }
-            if !root.isEmpty, pill.root != root, pill.observedClientID == nil { pill.root = root; pill.paintedLit = nil }
+            if !root.isEmpty { pill.root = root }
             if !threadID.isEmpty { pill.threadID = threadID }
             if !app.isEmpty { pill.app = app }
-            if herdr.isEmpty, !kitty.isEmpty, pill.observedClientID == nil, pill.kitty != kitty { pill.kitty = kitty; pill.paintedLit = nil }
             if sessionResumed {
                 pill.neutral = false; pill.activeTurnID = ""; pill.transcript = TranscriptScan()
                 pill.observedThreadID = threadID.isEmpty ? sessionID : threadID
@@ -1185,7 +770,6 @@ final class SpeechController {
                                                accent: self.color(for: source), neutral: pill.neutral)
             pill.badge.accent = self.color(for: source)
             pill.window.halfDot = pill.halfDot
-            self.paintKittyTab(pill, source: source)
             self.refreshBadge(pill)
             self.relayoutPills()
             pill.window.fadeIn()
@@ -1220,23 +804,9 @@ final class SpeechController {
         if badgesChanged { relayoutPills() }
         let stale = pillOrder.filter { source in
             guard let pill = pills[source] else { return false }
-            return pill.observedClientID == nil && !pill.lit && now.timeIntervalSince(pill.lastSeen) > pillIdleTimeout
+            return !pill.lit && now.timeIntervalSince(pill.lastSeen) > pillIdleTimeout
         }
         for source in stale { removePillOnMain(source: source) }
-    }
-
-    /// Remove a session's pill (from any thread).
-    private func neutralizeCodexClient(source: String) {
-        guard let pill = pills[source], pill.agent == "codex", !pill.neutral else { return }
-        if !pill.sessionID.isEmpty {
-            pill.retiredSessionIDs.append(pill.sessionID)
-            pill.retiredSessionIDs = Array(pill.retiredSessionIDs.suffix(16))
-        }
-        updatePill(source: source, label: pill.label, agent: pill.agent, root: pill.root,
-            threadID: "", transcriptPath: "", app: pill.app, kitty: pill.kitty,
-            lit: true, compacting: false, sessionID: pill.sessionID,
-            event: "SessionStart", sessionCleared: true)
-        pill.transcriptPath = ""; pill.transcriptOffset = 0; pill.threadID = ""
     }
 
     private func removePill(source: String, sessionID: String, transcriptPath: String) {
@@ -1244,12 +814,6 @@ final class SpeechController {
             guard let self, let pill = self.pills[source] else { return }
             if !sessionID.isEmpty, !pill.sessionID.isEmpty, sessionID != pill.sessionID { return }
             if !transcriptPath.isEmpty, !pill.transcriptPath.isEmpty, transcriptPath != pill.transcriptPath { return }
-            if pill.observedClientID != nil {
-                // A thread end can precede resume or replacement. Only a
-                // verified empty prompt means clear; presence handles exits.
-                if self.kittyDiscoveryTimer != nil { self.discoverKittySessions() }
-                return
-            }
             self.removePillOnMain(source: source)
         }
     }
@@ -1257,7 +821,6 @@ final class SpeechController {
     private func removePillOnMain(source: String) {
         guard let pill = pills.removeValue(forKey: source) else { return }
         pillOrder.removeAll { $0 == source }
-        if let target = pill.paintedKitty { clearKittyIfUnclaimed(target) }
         pill.window.fadeOut()
         if pill.badgeAttached { pill.badge.fadeOut() }
         relayoutPills()
@@ -1322,10 +885,9 @@ final class SpeechController {
 
     private static let halfDotFlipInterval: TimeInterval = 1
 
-    /// Sync the pill's half-filled dot and kitty marker with its subagents.
+    /// Sync the pill's half-filled dot with its subagents.
     private func applyHalfDot(_ pill: Pill, source: String) {
         pill.window.halfDot = pill.halfDot
-        paintKittyTab(pill, source: source)
     }
 
     /// The badge a pill should show, highest priority first: running subagents
@@ -1391,7 +953,6 @@ final class SpeechController {
                 pill.lit = readiness
                 pill.size = pill.window.setContent(label: pill.label, lit: readiness,
                                                    accent: self.color(for: source), neutral: pill.neutral)
-                paintKittyTab(pill, source: source)
                 pill.window.fadeIn()
                 layoutChanged = true
             }
@@ -1506,87 +1067,25 @@ final class SpeechController {
         return (String(decoding: data, as: UTF8.self), offset + UInt64(data.count))
     }
 
-    /// Mixed-provider boards pair by workspace; single-provider boards fill both columns.
+    /// One column follows the sprite, flipping left when the right side runs out of room.
     private func relayoutPills() {
-        guard let pet = pet else { return }
+        guard let pet else { return }
         let badgeSpace = pills.values.contains { $0.badgeContent != nil } ? badgeGap + SubagentBadgeWindow.size : 0
-        let hasKittyClients = pills.values.contains { $0.observedClientID != nil }
-        let pins = config.showSwitchboard && hasKittyClients ? config.pinnedWorkspaces : []
-        var placements: [String: Int] = [:]
-        var occupied = Set<Int>()
-        // Pinned rows represent Kitty tabs. A hook from another terminal or
-        // desktop session may report the same checkout without owning a pane.
-        for source in pillOrder {
-            guard let pill = pills[source], pill.observedClientID != nil,
-                  let index = pins.firstIndex(of: pill.workspaceTab) else { continue }
-            let slot = 2 * index + (pill.agent == "codex" ? 1 : 0)
-            if occupied.insert(slot).inserted { placements[source] = slot }
-        }
-        let extras = pillOrder.filter { placements[$0] == nil }
-        let rightExtras = extras.filter { pills[$0]?.agent == "codex" }.count
-        let extraRows = max(rightExtras, extras.count - rightExtras)
-        var rows = pins.count + extraRows
-        var slots = placements
-        var emptySlots: [Int: (label: String, agent: String)] = [:]
-        if pills.count > 1, let agent = pills.values.first?.agent,
-           pills.values.allSatisfy({ $0.agent == agent }) {
-            let ordered = placements.sorted { $0.value < $1.value }.map(\.key) + extras
-            slots = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.element, $0.offset) })
-            var next = slots.count
-            for (index, label) in pins.enumerated() where !occupied.contains(index * 2) && !occupied.contains(index * 2 + 1) {
-                emptySlots[next] = (label, agent)
-                next += 1
-            }
-            rows = (next + 1) / 2
-        } else {
-            for slot in 0..<(2 * pins.count) where !occupied.contains(slot) {
-                emptySlots[slot] = (pins[slot / 2], slot.isMultiple(of: 2) ? "claude" : "codex")
-            }
-        }
+        let rows = pillOrder.count
+        let screen = (pet.screen ?? NSScreen.main)?.visibleFrame
+        let left = screen.map { CompanionLayout.sessionsOnLeft(pet.frame, screen: $0, extraWidth: badgeSpace) } ?? false
+        pet.companionOnLeft = left
         pet.companionSideInset = rows == 0 ? 0 : CompanionLayout.sideInset(pet.frame) + badgeSpace
         pet.companionSessionInset = max(0, 10 + CGFloat(rows) * (PillWindow.height + CompanionLayout.rowGap) - CompanionLayout.rowGap - pet.frame.height)
         pet.constrainCompanionToScreen()
-
-        let vacant = Set(emptySlots.keys)
-        for slot in Set(vacantSlots.keys).subtracting(vacant) {
-            if let window = vacantSlots.removeValue(forKey: slot) {
-                pet.removeChildWindow(window)
-                window.orderOut(nil)
-            }
-        }
-        for (slot, entry) in emptySlots {
-            let frame = CompanionLayout.sessionFrame(index: rows - 1 - slot / 2, pet: pet.frame, onLeft: slot.isMultiple(of: 2))
-            let window = vacantSlots[slot] ?? PillWindow()
-            window.title = "\(entry.label) · \(entry.agent == "codex" ? "Codex" : "Claude") · No session"
-            window.setContent(label: entry.label, lit: false, accent: .clear, fixedWidth: frame.width, vacant: true)
-            window.setFrameOrigin(frame.origin)
-            if vacantSlots[slot] == nil {
-                window.ignoresMouseEvents = true
-                vacantSlots[slot] = window
-                pet.addChildWindow(window, ordered: .above)
-                window.fadeIn()
-            }
-        }
-        var sideRows: [Bool: Int] = [:]
-        for source in pillOrder {
+        for (row, source) in pillOrder.enumerated() {
             guard let pill = pills[source] else { continue }
-            let left = slots[source]?.isMultiple(of: 2) ?? (pill.agent != "codex")
-            let row: Int
-            let label = placements[source].map { pins[$0 / 2] } ?? pill.label
-            if let slot = slots[source] {
-                row = rows - 1 - slot / 2
-            } else {
-                row = sideRows[left, default: 0]
-                sideRows[left] = row + 1
-            }
             let frame = CompanionLayout.sessionFrame(index: row, pet: pet.frame, onLeft: left)
-            pill.window.title = "\(label) · \(pill.agent == "codex" ? "Codex" : "Claude")"
-            pill.size = pill.window.setContent(label: label, lit: pill.lit,
+            pill.window.title = "\(pill.label) · \(pill.agent == "codex" ? "Codex" : "Claude")"
+            pill.size = pill.window.setContent(label: pill.label, lit: pill.lit,
                 accent: color(for: source), fixedWidth: frame.width, neutral: pill.neutral)
             pill.window.setFrameOrigin(frame.origin)
-            // Subagent badge on the pill's outward side, away from the pet.
-            let bx = left ? frame.minX - badgeGap - SubagentBadgeWindow.size
-                                            : frame.maxX + badgeGap
+            let bx = left ? frame.minX - badgeGap - SubagentBadgeWindow.size : frame.maxX + badgeGap
             pill.badge.setFrameOrigin(NSPoint(x: bx, y: frame.minY))
         }
         onPillLayout?()
@@ -1594,7 +1093,7 @@ final class SpeechController {
 
     // MARK: - Labeling
 
-    /// Claude and Codex use bare project names; side and color identify them.
+    /// Claude and Codex use bare project names; accent colors identify them.
     private static func displayLabel(repo: String, agent: String) -> String {
         guard !repo.isEmpty else { return "" }
         switch agent {
@@ -1617,12 +1116,6 @@ final class SpeechController {
     }
 
     // MARK: - Transcript reading
-
-    private func rememberCodexTranscript(_ path: String, threadID: String) {
-        guard !path.isEmpty, !threadID.isEmpty else { return }
-        if knownCodexTranscripts.count >= 256, knownCodexTranscripts[threadID] == nil { knownCodexTranscripts.removeAll() }
-        knownCodexTranscripts[threadID] = path
-    }
 
     /// Codex internal agents can inherit the parent's hook session_id without
     /// supplying agent_id. Their own rollout metadata identifies them reliably.

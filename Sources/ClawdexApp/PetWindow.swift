@@ -28,15 +28,19 @@ final class PetWindow: NSPanel {
     /// Fired after a resize drag settles on a new scale.
     var onScaleChanged: ((CGFloat) -> Void)?
 
+    /// Width reserved for the single pill column, on companionOnLeft only.
     var companionSideInset: CGFloat = 0
+    var companionOnLeft = false
     var companionBottomInset: CGFloat = 0
     var companionSpeechInset: CGFloat = 0
     var companionSessionInset: CGFloat = 0
 
     func constrainCompanionToScreen() {
         guard let screen = (screen ?? NSScreen.main)?.visibleFrame else { return }
+        let floorInset = companionBottomInset > 0 ? CompanionLayout.sideInset(frame) : 0
         let adjusted = CompanionLayout.constrainedPet(frame, screen: screen,
-            sides: max(companionSideInset, companionBottomInset > 0 ? CompanionLayout.sideInset(frame) : 0),
+            left: max(floorInset, companionOnLeft ? companionSideInset : 0),
+            right: max(floorInset, companionOnLeft ? 0 : companionSideInset),
             bottom: companionBottomInset, top: max(companionSpeechInset, companionSessionInset))
         if adjusted.origin != frame.origin { setFrameOrigin(adjusted.origin) }
     }
@@ -147,10 +151,11 @@ final class PetWindow: NSPanel {
 
     func dragMoved(stepDx: CGFloat) {
         guard isDragging else { return }
-        // Hysteresis: ignore micro-jitter under 1 point.
-        if abs(stepDx) < 1.0 { return }
-        let row: AnimationRow = stepDx >= 0 ? .runningRight : .runningLeft
-        applyDisplayedRow(row)
+        // Horizontal hysteresis affects animation only; overlays follow vertical drags too.
+        if abs(stepDx) >= 1.0 {
+            let row: AnimationRow = stepDx >= 0 ? .runningRight : .runningLeft
+            applyDisplayedRow(row)
+        }
         onMoved?()
     }
 

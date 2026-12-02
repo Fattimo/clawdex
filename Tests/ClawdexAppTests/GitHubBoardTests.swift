@@ -202,20 +202,20 @@ final class GitHubBoardTests: XCTestCase {
         XCTAssertNil(GitHubBoardNavigation.mergeURL(repository: "other.example/repo/extra", orderedNumbers: [3], pullRequests: prs))
     }
 
-    func testCompanionGeometryBalancesSwitchesAndKeepsTheFloorReachable() {
+    func testCompanionGeometryKeepsOneStackAndTheFloorReachable() {
         let screen = NSRect(x: -1440, y: 30, width: 1440, height: 870)
         for scale in [0.5, 0.75, 1.5] {
             let original = NSRect(x: screen.maxX - 20, y: screen.minY, width: 192 * scale, height: 192 * scale)
             let pet = CompanionLayout.constrainedPet(original, screen: screen,
-                sides: CompanionLayout.sideInset(original), bottom: CompanionLayout.floorGap + CompanionLayout.floorHeight)
+                left: CompanionLayout.sideInset(original), right: CompanionLayout.sideInset(original), bottom: CompanionLayout.floorGap + CompanionLayout.floorHeight)
             let floor = CompanionLayout.floorFrame(pet)
             XCTAssertTrue(screen.contains(floor))
             XCTAssertEqual(pet.minY - floor.maxY, 4)
             XCTAssertEqual(floor.midX, pet.midX)
-            let switches = (0..<4).map { CompanionLayout.sessionFrame(index: $0, pet: pet) }
+            let switches = (0..<4).map { CompanionLayout.sessionFrame(index: $0, pet: pet, onLeft: true) }
             XCTAssertEqual(switches[0].minX, switches[2].minX)
             XCTAssertEqual(switches[1].minX, switches[3].minX)
-            XCTAssertEqual(switches[0].minY, switches[1].minY)
+            XCTAssertGreaterThan(switches[1].minY, switches[0].maxY)
             XCTAssertGreaterThan(switches[2].minY, switches[0].maxY)
             for frame in switches {
                 XCTAssertTrue(screen.contains(frame))
@@ -223,7 +223,7 @@ final class GitHubBoardTests: XCTestCase {
                 XCTAssertFalse(frame.intersects(pet.insetBy(dx: 8, dy: 0)))
             }
             XCTAssertEqual(switches[0].minX, floor.minX)
-            XCTAssertEqual(switches[1].maxX, floor.maxX)
+            XCTAssertEqual(Set(switches.map(\.minX)).count, 1)
         }
     }
 }
